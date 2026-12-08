@@ -5,13 +5,27 @@ import { Folder, Gauge, HardDrive, Palette, Settings as SettingsIcon, Share2, X 
 import { useAppStore } from '../stores/app';
 import { api, isTauri } from '../lib/bridge';
 import type { AppSettings } from '../types';
+import { CHANNELS } from '../data/channels';
+
+// 分类目录键与后端 classify 规则 id 一致（archive/app/video/doc）
+const CATEGORY_DIRS = [
+  { key: 'archive', label: '镜像压缩' },
+  { key: 'app', label: '应用程序' },
+  { key: 'video', label: '影视视频' },
+  { key: 'doc', label: '文档' },
+] as const;
 
 const props = defineProps<{ isOpen: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
 const store = useAppStore();
 const activeTab = ref<'general' | 'network' | 'torrent' | 'appearance'>('general');
-const local = reactive<AppSettings>({ ...store.settings });
+// 深拷贝：categoryDirs 是嵌套对象，浅拷贝会让未保存的编辑直接改到 store
+const snapshot = (): AppSettings => ({
+  ...store.settings,
+  categoryDirs: { ...store.settings.categoryDirs },
+});
+const local = reactive<AppSettings>(snapshot());
 const savedSuccess = ref(false);
 const detecting = ref(false);
 const testing = ref(false);
@@ -72,7 +86,7 @@ async function testConnection() {
 watch(
   () => props.isOpen,
   (open) => {
-    if (open) Object.assign(local, store.settings);
+    if (open) Object.assign(local, snapshot());
   },
 );
 
@@ -91,6 +105,49 @@ async function browseFolder() {
     const { open } = await import('@tauri-apps/plugin-dialog');
     const picked = await open({ directory: true, multiple: false, title: '选择默认下载目录' });
     if (typeof picked === 'string' && picked) local.defaultSavePath = picked;
+  } catch (e) {
+    store.addToast(`目录选择失败: ${String(e)}`, 'error');
+  }
+}
+
+// GitHub 加速通道测速：切到网络页自动测一次，可手动重测
+const latencies = ref<Record<string, number | null>>({});
+const measuring = ref(false);
+async function measureChannels() {
+  if (!isTauri || measuring.value) return;
+  measuring.value = true;
+  try {
+    const list = await api.measureChannels();
+    const next: Record<string, number | null> = {};
+    for (const c of list) next[c.id] = c.latency_ms;
+    latencies.value = next;
+  } catch (e) {
+    store.addToast(`通道测速失败: ${String(e)}`, 'error');
+  } finally {
+    measuring.value = false;
+  }
+}
+watch([() => props.isOpen, activeTab], ([open, tab]) => {
+  if (open && tab === 'network') void measureChannels();
+});
+function latencyText(id: string): string {
+  const v = latencies.value[id];
+  if (v === undefined) return measuring.value ? '…' : (CHANNELS.find((c) => c.id === id)?.latencyHint ?? '--');
+  return v === null ? '不可用' : `${v} ms`;
+}
+function latencyClass(id: string): string {
+  const v = latencies.value[id];
+  if (v === undefined) return 'text-slate-400';
+  if (v === null) return 'text-rose-500';
+  return v <= 100 ? 'text-emerald-600 dark:text-emerald-400' : v <= 300 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-500';
+}
+
+async function browseCategoryDir(key: 'archive' | 'app' | 'video' | 'doc') {
+  if (!isTauri) return;
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({ directory: true, multiple: false, title: '选择分类保存目录' });
+    if (typeof picked === 'string' && picked) local.categoryDirs[key] = picked;
   } catch (e) {
     store.addToast(`目录选择失败: ${String(e)}`, 'error');
   }
@@ -190,10 +247,81 @@ function copyToken(token: string) {
               <input v-model="local.soundEnabled" type="checkbox" class="h-4 w-4 rounded text-blue-600 focus:ring-0" />
               <span class="text-slate-700 dark:text-slate-300">下载完成提示音</span>
             </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="local.autoOpen" type="checkbox" class="h-4 w-4 rounded text-blue-600 focus:ring-0" />
+              <span class="text-slate-700 dark:text-slate-300">下载完成后自动打开所在文件夹</span>
+            </label>
+
+            <!-- 分类保存目录 -->
+            <div class="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+              <label class="flex cursor-pointer items-center gap-2">
+                <input v-model="local.classifyEnabled" type="checkbox" class="h-4 w-4 rounded text-blue-600 focus:ring-0" />
+                <span class="font-semibold text-slate-700 dark:text-slate-300">按文件类型分目录保存</span>
+              </label>
+              <p class="text-[10px] text-slate-400">留空使用默认下载目录；对新建任务生效</p>
+              <div v-for="cat in CATEGORY_DIRS" :key="cat.key" class="flex items-center gap-2">
+                <span class="w-14 shrink-0 text-[11px] text-slate-600 dark:text-slate-300">{{ cat.label }}</span>
+                <input
+                  v-model="local.categoryDirs[cat.key]"
+                  type="text"
+                  :disabled="!local.classifyEnabled"
+                  :placeholder="local.defaultSavePath"
+                  class="h-8 flex-1 rounded-md border border-slate-200 bg-white px-2.5 font-mono text-[11px] text-slate-900 outline-none focus:border-blue-500 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  :disabled="!local.classifyEnabled"
+                  class="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-slate-200 bg-slate-100 text-slate-700 transition-colors hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  @click="browseCategoryDir(cat.key)"
+                >
+                  <Folder class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
 
           <!-- 网络与限速 -->
           <div v-else-if="activeTab === 'network'" class="space-y-4">
+            <!-- GitHub 加速通道 -->
+            <div class="space-y-2">
+              <div class="flex items-center justify-between">
+                <label class="font-semibold text-slate-700 dark:text-slate-300">GitHub 加速通道</label>
+                <button
+                  type="button"
+                  :disabled="measuring"
+                  class="cursor-pointer rounded-md border border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] text-slate-700 transition-colors hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  @click="measureChannels"
+                >
+                  {{ measuring ? '测速中…' : '重新测速' }}
+                </button>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  v-for="c in CHANNELS"
+                  :key="c.id"
+                  type="button"
+                  :title="c.description"
+                  class="flex cursor-pointer items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors"
+                  :class="
+                    local.engine === c.id
+                      ? 'border-blue-500 bg-blue-500/10 ring-1 ring-blue-500/30'
+                      : 'border-slate-200 hover:border-slate-400 dark:border-slate-700 dark:hover:border-slate-500'
+                  "
+                  @click="local.engine = c.id"
+                >
+                  <span class="flex min-w-0 flex-col">
+                    <span class="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">{{ c.name }}</span>
+                    <span class="text-[10px] text-slate-400">{{ c.tag }}</span>
+                  </span>
+                  <span class="ml-2 shrink-0 font-mono text-[11px] tabular-nums" :class="latencyClass(c.id)">
+                    {{ latencyText(c.id) }}
+                  </span>
+                </button>
+              </div>
+              <p class="text-[10px] leading-relaxed text-slate-400">
+                未勾选「通过 Clash 代理下载」的 GitHub 任务使用此通道；外部直链始终直连。对新开始的任务生效。
+              </p>
+            </div>
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
                 <label class="font-semibold text-slate-700 dark:text-slate-300">Clash 本地代理端口</label>
@@ -240,7 +368,7 @@ function copyToken(token: string) {
                 </span>
               </div>
               <input v-model.number="local.globalDownloadLimit" type="range" min="0" max="51200" step="1024" class="w-full cursor-pointer accent-blue-600" />
-              <p class="text-[10px] text-slate-400">0 = 不限速；乌龟限速开关等效于 1024 KB/s 全局限速</p>
+              <p class="text-[10px] text-slate-400">0 = 不限速；乌龟限速开关等效于 1024 KB/s。全部任务共用这一个上限（含 BT 任务），保存后立即生效</p>
             </div>
             <div class="space-y-1.5">
               <label class="font-semibold text-slate-700 dark:text-slate-300">全局上传限速（BT 做种）</label>

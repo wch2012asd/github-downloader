@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 编辑任务（仅 HTTP）：文件名 / 保存目录 / 线程数 / Clash 通道
+// 编辑任务（仅 HTTP）：文件名 / 保存目录 / 线程数 / Clash 通道 / 单任务限速
 import { ref, watch } from 'vue';
 import { Folder, Pencil, X } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
@@ -14,6 +14,8 @@ const name = ref('');
 const savePath = ref('');
 const threads = ref(8);
 const useClash = ref(false);
+// 单任务限速（KB/s，0 = 不限）；后端按 B/s 存储
+const limitKbps = ref(0);
 const saving = ref(false);
 const errorMsg = ref('');
 
@@ -25,6 +27,7 @@ watch(
       savePath.value = t.savePath;
       threads.value = t.threads;
       useClash.value = !!t.useClash;
+      limitKbps.value = t.limitBps ? Math.round(t.limitBps / 1024) : 0;
       errorMsg.value = '';
       saving.value = false;
     }
@@ -62,6 +65,7 @@ async function save() {
       saveDir: savePath.value,
       segments: threads.value,
       useClash: useClash.value,
+      limitBps: Math.max(0, Math.round(limitKbps.value * 1024)),
     });
     await store.loadFromBackend();
     store.addLog(`任务已更新: ${name.value.trim()}`, 'info', props.task.id);
@@ -134,15 +138,30 @@ async function save() {
             </div>
             <input v-model.number="threads" type="range" min="1" max="32" step="1" class="w-full cursor-pointer accent-blue-600" />
           </div>
-          <div class="flex items-center gap-2 pt-4">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+              <label class="text-[11px] font-semibold text-slate-600 dark:text-slate-400">单任务限速 (KB/s)</label>
+              <span class="font-mono font-semibold text-blue-600 dark:text-blue-400">{{ limitKbps > 0 ? limitKbps : '不限' }}</span>
+            </div>
             <input
-              id="editUseClash"
-              v-model="useClash"
-              type="checkbox"
-              class="h-4 w-4 cursor-pointer rounded border-slate-300 text-blue-600 focus:ring-0 dark:border-slate-700"
+              v-model.number="limitKbps"
+              type="number"
+              min="0"
+              step="64"
+              placeholder="0 = 不限速"
+              class="h-9 w-full rounded-md border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100"
             />
-            <label for="editUseClash" class="cursor-pointer text-xs text-slate-700 dark:text-slate-300">通过 Clash 代理下载</label>
           </div>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <input
+            id="editUseClash"
+            v-model="useClash"
+            type="checkbox"
+            class="h-4 w-4 cursor-pointer rounded border-slate-300 text-blue-600 focus:ring-0 dark:border-slate-700"
+          />
+          <label for="editUseClash" class="cursor-pointer text-xs text-slate-700 dark:text-slate-300">通过 Clash 代理下载</label>
         </div>
 
         <p class="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-[11px] leading-relaxed text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">

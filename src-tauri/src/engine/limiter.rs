@@ -3,28 +3,45 @@
 //! 设计要点：
 //! - `rate_bps = 0` 视为不限速（acquire 立即返回）
 //! - 桶初始满（1 秒突发量），对齐 TCP 慢启动观感
-//! - 等待以 ≤100ms 分片睡眠，等待期间**不持有锁**，保证暂停/取消在 100ms 级别响应
+//! - 速率可运行时调整（[`Limiter::set_rate`]）：全局限速器由全部 HTTP 任务**共享同一个实例**，
+//!   调整一次即对所有在传任务立即生效
+//! - 等待以 ≤50ms 分片睡眠，等待期间**不持有锁**，保证暂停/取消快速响应
 //! - 与 30s 读超时的互作：读超时只包裹网络 chunk 读取，限速等待发生在写入侧，
 //!   结构上不可能误触（专项集成测试见 downloader::tests::it_speed_limit_no_read_timeout）
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// 单速率令牌桶。
+/// 单速率令牌桶；速率可运行时调整，`0` 表示不限速。
 pub struct Limiter {
-    rate_bps: u64,
-    /// (剩余令牌, 上次补充时刻)
+    /// 当前速率（B/s）；0 = 不限速
+    rate_bps: AtomicU64,
+    /// (剩余令牌, 上次补充时刻)；允许为负（负债模型）
     state: Mutex<(f64, Instant)>,
 }
 
 impl Limiter {
-    /// 创建限速器；`rate_bps` 必须 > 0。
+    /// 创建限速器；`rate_bps = 0` 表示不限速。
     pub fn new(rate_bps: u64) -> Self {
-        assert!(rate_bps > 0, "限速速率必须大于 0（不限速请用 None）");
         Self {
-            rate_bps,
+            rate_bps: AtomicU64::new(rate_bps),
             state: Mutex::new((rate_bps as f64, Instant::now())),
         }
+    }
+
+    /// 运行时调整速率（B/s，0 = 不限速），对所有共享本限速器的任务立即生效。
+    /// 余额重置为新桶容量：清掉旧速率下的负债与盈余，切换瞬间允许一次 1 秒突发。
+    pub fn set_rate(&self, rate_bps: u64) {
+        self.rate_bps.store(rate_bps, Ordering::Relaxed);
+        *self.state.lock().unwrap() = (rate_bps as f64, Instant::now());
+    }
+
+    /// 按速率把余额补充到 `now`，并截断到桶容量（= 1 秒配额）。
+    fn refill(state: &mut (f64, Instant), now: Instant, rate: u64) {
+        state.0 = (state.0 + now.duration_since(state.1).as_secs_f64() * rate as f64)
+            .min(rate as f64);
+        state.1 = now;
     }
 
     /// 获取 n 字节的发送预算。
@@ -33,17 +50,19 @@ impl Limiter {
     /// 之后等待按速率的持续补充把余额"还清"到 ≥0。等待期间不重新扣减，
     /// 并发任务的扣减互相延长等待 —— 这正是共享限速的公平语义。
     pub async fn acquire(&self, want: usize) {
+        let rate = self.rate_bps.load(Ordering::Relaxed);
+        if rate == 0 {
+            return;
+        }
         let initial_wait = {
             let mut st = self.state.lock().unwrap();
             let now = Instant::now();
-            st.0 = (st.0 + now.duration_since(st.1).as_secs_f64() * self.rate_bps as f64)
-                .min(self.rate_bps as f64);
-            st.1 = now;
+            Self::refill(&mut st, now, rate);
             st.0 -= want as f64;
             if st.0 >= 0.0 {
                 None
             } else {
-                Some(-st.0 / self.rate_bps as f64)
+                Some(-st.0 / rate as f64)
             }
         };
         let Some(total_wait) = initial_wait else {
@@ -52,12 +71,14 @@ impl Limiter {
         // 分片等待余额还清；防御性上限（1.5×+1s）保证异常情况下放行而非卡死任务
         let deadline = Instant::now() + Duration::from_secs_f64(total_wait * 1.5 + 1.0);
         loop {
+            // 等待期间被改为不限速：立即放行
+            let rate = self.rate_bps.load(Ordering::Relaxed);
+            if rate == 0 {
+                return;
+            }
             let cleared = {
                 let mut st = self.state.lock().unwrap();
-                let now = Instant::now();
-                st.0 = (st.0 + now.duration_since(st.1).as_secs_f64() * self.rate_bps as f64)
-                    .min(self.rate_bps as f64);
-                st.1 = now;
+                Self::refill(&mut st, Instant::now(), rate);
                 st.0 >= 0.0
             };
             if cleared || Instant::now() > deadline {
@@ -143,5 +164,62 @@ mod tests {
         let start = Instant::now();
         limits.acquire(1024 * 1024).await;
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn zero_rate_is_unlimited() {
+        let limiter = Limiter::new(0);
+        let start = Instant::now();
+        limiter.acquire(50 * 1024 * 1024).await;
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// 回归：速率可运行时调整——不限速 → 限速立即生效 → 再改回不限速立即放行。
+    #[tokio::test]
+    async fn set_rate_takes_effect_immediately() {
+        let limiter = Limiter::new(0);
+        limiter.acquire(10_000_000).await; // 不限速：瞬间通过
+
+        limiter.set_rate(200_000);
+        // 桶容量 200KB（突发）：取 500KB → 剩余 300KB / 200KB/s = 1.5s
+        let start = Instant::now();
+        limiter.acquire(500_000).await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(1200),
+            "调大后限速未生效（仅 {:?}）",
+            start.elapsed()
+        );
+
+        limiter.set_rate(0);
+        let start = Instant::now();
+        limiter.acquire(10_000_000).await;
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "改回不限速后仍被阻塞（{:?}）",
+            start.elapsed()
+        );
+    }
+
+    /// 回归：共享同一个限速器的并发任务，总吞吐受同一个上限约束（"全局"的真实语义）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_bucket_bounds_total_throughput() {
+        let limiter = std::sync::Arc::new(Limiter::new(200_000));
+        let start = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let l = limiter.clone();
+            tasks.push(tokio::spawn(async move {
+                l.acquire(100_000).await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        // 总量 400KB，桶容量 200KB → 剩余 200KB / 200KB/s = 1.0s
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "共享限速器未约束总吞吐（仅 {elapsed:?}）",
+        );
     }
 }

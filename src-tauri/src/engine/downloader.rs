@@ -511,6 +511,33 @@ pub async fn fetch_size(url: &str, proxy: Option<&str>, timeout_seconds: u32) ->
     header_u64(resp.headers(), reqwest::header::CONTENT_LENGTH)
 }
 
+/// 新建任务前探测资源元数据（预估大小 + 服务端建议文件名）。
+/// HEAD 被拒时退化为 `GET Range: bytes=0-0`（probe_resource 语义），不可达/404 返回 None。
+pub async fn probe_url_meta(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_seconds: u32,
+) -> Option<UrlMeta> {
+    let timeout = Duration::from_secs(timeout_seconds.max(5) as u64);
+    let client = build_client(proxy, timeout).ok()?;
+    match probe_resource(&client, url, timeout).await {
+        Ok(p) => Some(UrlMeta {
+            total: p.total,
+            filename: p.filename,
+        }),
+        Err(ProbeFail::NotFound | ProbeFail::Unreachable) => None,
+    }
+}
+
+/// URL 探测结果（IPC 序列化用）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UrlMeta {
+    /// 服务端给出的总大小（字节）；无 Content-Length 时为 None
+    pub total: Option<u64>,
+    /// Content-Disposition 建议文件名
+    pub filename: Option<String>,
+}
+
 // ────────────────────────── 单流下载（对齐 v1 行为） ──────────────────────────
 
 async fn run_single(

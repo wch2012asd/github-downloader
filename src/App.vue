@@ -52,6 +52,8 @@ onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   // 桌面应用：全局屏蔽 WebView 默认右键菜单（任务卡自带自定义右键菜单）
   window.addEventListener('contextmenu', (e) => e.preventDefault());
+  // 首次交互预热音频上下文（自动播放策略要求播放提示音前存在用户手势）
+  window.addEventListener('pointerdown', () => store.prewarmAudio(), { once: true });
   store.init();
 });
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));

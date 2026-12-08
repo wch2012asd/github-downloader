@@ -128,7 +128,105 @@ fn clear_resume_artifacts(save_dir: &Path, name: &str) {
     }
 }
 
-/// 编辑任务（HTTP）：更新名称/保存目录/线程数/Clash 通道。
+/// 一条加速通道的测速结果。
+#[derive(serde::Serialize)]
+pub struct ChannelLatency {
+    pub id: String,
+    /// 延迟毫秒；None = 通道不可用
+    pub latency_ms: Option<u32>,
+}
+
+/// 并发测量全部 GitHub 加速通道（clash / ghproxy / kkgithub / moeyy / direct）。
+/// 阻塞式探测放入线程池并行执行，不卡 UI。
+#[tauri::command]
+pub async fn measure_channels(state: State<'_, Arc<AppState>>) -> Result<Vec<ChannelLatency>, String> {
+    let port = state
+        .store
+        .get_setting("proxy_port")
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|s| s.parse::<u16>().ok());
+    let ghproxy = state
+        .store
+        .get_setting("ghproxy_prefix")
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| crate::core::config::DEFAULT_GHPROXY_PREFIX.into());
+    let kkgithub = state
+        .store
+        .get_setting("kkgithub_host")
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| crate::core::config::DEFAULT_KKGITHUB_HOST.into());
+    let mut handles = Vec::new();
+    for c in crate::core::engines::CHANNELS.iter() {
+        let (id, ghproxy, kkgithub) = (c.id, ghproxy.clone(), kkgithub.clone());
+        handles.push(tokio::task::spawn_blocking(move || {
+            crate::core::engines::measure_latency(id, port, &ghproxy, &kkgithub)
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for (c, h) in crate::core::engines::CHANNELS.iter().zip(handles) {
+        let latency_ms = match h.await {
+            Ok(v) => v,
+            Err(_) => None,
+        };
+        out.push(ChannelLatency {
+            id: c.id.to_string(),
+            latency_ms,
+        });
+    }
+    Ok(out)
+}
+
+/// 设置同时下载任务数上限（≥1）：落库 + 运行时生效，调大后排队任务自动补位。
+#[tauri::command]
+pub async fn set_max_parallel(
+    state: State<'_, Arc<AppState>>,
+    value: u32,
+) -> Result<u32, String> {
+    let n = value.max(1) as usize;
+    state
+        .store
+        .set_setting("max_concurrent", &n.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    state.manager.set_max_parallel(n);
+    Ok(n as u32)
+}
+
+/// 全局下载限速（B/s，0 = 不限）：落库，并**立即生效**于所有在传任务——
+/// HTTP 任务共享的限速器与 BT 会话的下载限速同步调整（乌龟限速开关同样走这里）。
+#[tauri::command]
+pub async fn set_global_download_limit(state: State<'_, Arc<AppState>>, bps: u64) -> Result<(), String> {
+    state
+        .store
+        .set_setting("global_limit_bps", &bps.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    state.manager.set_global_download_limit(bps);
+    if let Some(engine) = state.bt.get() {
+        engine.set_download_limit(bps.min(u32::MAX as u64) as u32);
+    }
+    Ok(())
+}
+
+/// BT 上传限速（B/s，0 = 不限）：落库；BT 会话已创建则即时生效。
+#[tauri::command]
+pub async fn set_bt_upload_limit(state: State<'_, Arc<AppState>>, bps: u64) -> Result<(), String> {
+    let bps = bps.min(u32::MAX as u64) as u32;
+    state
+        .store
+        .set_setting("bt_upload_limit_bps", &bps.to_string())
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(engine) = state.bt.get() {
+        engine.set_upload_limit(bps);
+    }
+    Ok(())
+}
+
+/// 编辑任务（HTTP）：更新名称/保存目录/线程数/Clash 通道/单任务限速。
 /// 运行中的任务会先取消，字段落库后按需自动续传（part 断点保留，改名/改目录/改线程数将重新开始）。
 #[tauri::command]
 pub async fn update_task(
@@ -138,6 +236,7 @@ pub async fn update_task(
     save_dir: String,
     segments: Option<u32>,
     use_clash: bool,
+    limit_bps: Option<u64>,
 ) -> Result<(), String> {
     let record = state
         .store
@@ -171,7 +270,15 @@ pub async fn update_task(
     }
     state
         .store
-        .update_task_fields(&id, name, save_dir.trim(), segments.map(|s| s as i64), use_clash)
+        .update_task_fields(
+            &id,
+            name,
+            save_dir.trim(),
+            segments.map(|s| s as i64),
+            use_clash,
+            // 0 = 不限速（引擎按 >0 过滤）；None = 不修改该字段
+            limit_bps.map(|v| v as i64),
+        )
         .await
         .map_err(|e| e.to_string())?;
     // 编辑前在下载的：用新参数自动续传（resume 冷恢复路径会重新入队）
@@ -385,4 +492,100 @@ pub fn test_clash_proxy(port: u16) -> ClashTestResult {
 #[allow(dead_code)]
 pub(crate) fn save_path_of(save_dir: &str, name: &str) -> PathBuf {
     Path::new(save_dir).join(name)
+}
+
+// ────────────────────────── URL 探测与日志持久化 ──────────────────────────
+
+/// 新建任务前探测资源元数据（预估大小 + 服务端建议文件名）；不可达/404 返回 null。
+/// `use_clash = true` 时经 Clash 端口探测（对齐任务创建时的真实链路）。
+#[tauri::command]
+pub async fn probe_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    use_clash: Option<bool>,
+) -> Result<Option<crate::engine::downloader::UrlMeta>, String> {
+    let port = state
+        .store
+        .get_setting("proxy_port")
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|s| s.parse::<u16>().ok());
+    let proxy = match (use_clash, port) {
+        (Some(true), Some(p)) => Some(format!("http://127.0.0.1:{p}")),
+        _ => None,
+    };
+    Ok(crate::engine::downloader::probe_url_meta(&url, proxy.as_deref(), 8).await)
+}
+
+/// 日志文件路径（数据目录下 logs/engine.log）。
+fn log_file_path(state: &AppState) -> PathBuf {
+    state.data_dir.join("logs").join("engine.log")
+}
+
+/// 追加日志行（前端日志缓冲批量落盘；崩溃/重启后可读回）。
+/// 行格式由前端组装：`时间戳\t级别\t消息`。
+#[tauri::command]
+pub async fn append_log_lines(
+    state: State<'_, Arc<AppState>>,
+    lines: Vec<String>,
+) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = log_file_path(&state);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        for line in &lines {
+            writeln!(f, "{line}").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 读回日志尾部（旧→新，最多 `max_lines` 行）；文件不存在返回空。
+/// 只读文件尾部 256KB，避免长期运行后大文件全量加载。
+#[tauri::command]
+pub async fn read_log_tail(
+    state: State<'_, Arc<AppState>>,
+    max_lines: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let path = log_file_path(&state);
+    let max_lines = max_lines.unwrap_or(500).min(5000);
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let start = len.saturating_sub(256 * 1024);
+        f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        f.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        let mut lines: Vec<&str> = text.lines().collect();
+        if start > 0 && !lines.is_empty() {
+            // 截断起点落在行中间：丢弃首个残行
+            lines.remove(0);
+        }
+        let skip = lines.len().saturating_sub(max_lines);
+        Ok(lines.into_iter().skip(skip).map(str::to_string).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 导出文本到用户选择的路径（日志导出用）。
+#[tauri::command]
+pub async fn save_text_file(path: String, content: String) -> Result<(), String> {
+    tokio::fs::write(&path, content).await.map_err(|e| e.to_string())
 }

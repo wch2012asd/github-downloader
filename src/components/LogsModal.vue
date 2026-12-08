@@ -1,25 +1,57 @@
 <script setup lang="ts">
-// 内核运行日志：级别筛选 / 复制 / 清空
+// 内核运行日志：级别筛选 / 关键字搜索 / 复制 / 导出 / 清空
 import { computed, ref } from 'vue';
-import { Check, Copy, Terminal, Trash2, X } from 'lucide-vue-next';
+import { Check, Copy, Download, Search, Terminal, Trash2, X } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
+import { api, isTauri } from '../lib/bridge';
 
 defineProps<{ isOpen: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void; (e: 'clearLogs'): void }>();
 
 const store = useAppStore();
 const filterLevel = ref<'all' | 'info' | 'warn' | 'error'>('all');
+const searchText = ref('');
 const copied = ref(false);
+const exporting = ref(false);
 
-const filteredLogs = computed(() =>
-  store.logs.filter((l) => filterLevel.value === 'all' || l.level === filterLevel.value),
-);
+const filteredLogs = computed(() => {
+  const q = searchText.value.toLowerCase().trim();
+  return store.logs.filter((l) => {
+    if (filterLevel.value !== 'all' && l.level !== filterLevel.value) return false;
+    if (q && !l.message.toLowerCase().includes(q)) return false;
+    return true;
+  });
+});
+
+function formatLogs(): string {
+  return filteredLogs.value.map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.message}`).join('\n');
+}
 
 async function copyLogs() {
-  const text = filteredLogs.value.map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.message}`).join('\n');
-  await navigator.clipboard.writeText(text);
+  await navigator.clipboard.writeText(formatLogs());
   copied.value = true;
   setTimeout(() => (copied.value = false), 1500);
+}
+
+/** 导出为 .log 文件（对话框选保存路径；浏览器 dev 模式跳过） */
+async function exportLogs() {
+  if (!isTauri) return;
+  exporting.value = true;
+  try {
+    const { save } = await import('@tauri-apps/plugin-dialog');
+    const path = await save({
+      title: '导出运行日志',
+      defaultPath: 'vortexdl-log.log',
+      filters: [{ name: '日志', extensions: ['log', 'txt'] }],
+    });
+    if (!path) return;
+    await api.saveTextFile(path, formatLogs());
+    store.addToast(`日志已导出: ${path}`, 'success');
+  } catch (e) {
+    store.addToast(`导出失败: ${String(e)}`, 'error');
+  } finally {
+    exporting.value = false;
+  }
 }
 </script>
 
@@ -65,6 +97,15 @@ async function copyLogs() {
           </button>
         </div>
         <div class="flex items-center gap-2">
+          <div class="relative">
+            <Search class="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+            <input
+              v-model="searchText"
+              type="text"
+              placeholder="搜索关键字"
+              class="h-7 w-40 rounded-md border border-slate-200 bg-white pl-7 pr-2 text-[11px] text-slate-900 outline-none placeholder:text-slate-400 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+            />
+          </div>
           <button
             class="flex cursor-pointer items-center gap-1 text-[11px] text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
             @click="copyLogs"
@@ -72,6 +113,13 @@ async function copyLogs() {
             <Check v-if="copied" class="h-3.5 w-3.5 text-emerald-500" />
             <Copy v-else class="h-3.5 w-3.5" />
             <span>{{ copied ? '已复制' : '复制日志' }}</span>
+          </button>
+          <button
+            v-if="isTauri"
+            class="flex cursor-pointer items-center gap-1 text-[11px] text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+            @click="exportLogs"
+          >
+            <Download class="h-3.5 w-3.5" /><span>{{ exporting ? '导出中…' : '导出' }}</span>
           </button>
           <button
             class="flex cursor-pointer items-center gap-1 text-[11px] text-slate-600 transition-colors hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400"

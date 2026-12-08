@@ -8,6 +8,12 @@ edition = "2021"
 name = "vortexdl_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# release 构建必须启用（cargo build --release --features custom-protocol）：
+# 否则 generate_context! 嵌入 devUrl（localhost:1420），正式 exe 打开即"拒绝连接"。
+# dev 模式（npm run tauri dev / tauri CLI build）由 CLI 自动处理，勿手动启用。
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

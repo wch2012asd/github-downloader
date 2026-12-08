@@ -31,16 +31,21 @@ enum Cmd {
     Done(String, bool, String),
     /// 进度落库（引擎事件 500ms 节流；HTTP/BT 共用）
     Progress(String, u64, Option<u64>),
+    /// 并行上限调大后重新补位
+    Refill,
 }
 
 pub struct TaskManager {
     store: Store,
-    max_parallel: usize,
+    /// 并行上限（设置页可运行时调整；调大后触发补位）
+    max_parallel: std::sync::atomic::AtomicUsize,
     inner: Arc<Mutex<Inner>>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     events: broadcast::Sender<(String, TaskEvent)>,
     /// BT 会话（应用级共享，首次 BT 任务时按设置惰性创建）
     bt: tokio::sync::OnceCell<Arc<BtEngine>>,
+    /// 全局下载限速器：全部 HTTP 任务**共享同一实例**，调整一次对所有在传任务立即生效
+    global_limiter: Arc<Limiter>,
 }
 
 #[derive(Default)]
@@ -66,11 +71,12 @@ impl TaskManager {
         let (events, _) = broadcast::channel(1024);
         let mgr = Arc::new(Self {
             store,
-            max_parallel: max_parallel.max(1),
+            max_parallel: std::sync::atomic::AtomicUsize::new(max_parallel.max(1)),
             inner: Arc::new(Mutex::new(Inner::default())),
             cmd_tx,
             events,
             bt,
+            global_limiter: Arc::new(Limiter::new(0)),
         });
         tokio::spawn(mgr_loop(mgr.clone(), cmd_rx));
         mgr
@@ -125,6 +131,19 @@ impl TaskManager {
 
     pub async fn cancel(&self, id: &str) {
         let _ = self.cmd_tx.send(Cmd::Cancel(id.to_string()));
+    }
+
+    /// 设置全局下载限速（B/s，0 = 不限）：对所有在传的 HTTP 任务立即生效。
+    /// 调用方负责同步写设置与 BT 会话（见 commands::set_global_download_limit）。
+    pub fn set_global_download_limit(&self, bps: u64) {
+        self.global_limiter.set_rate(bps);
+    }
+
+    /// 调整并行上限（≥1）。调大后立即补位；调小不强制暂停已在跑的任务，仅停止补位。
+    pub fn set_max_parallel(&self, n: usize) {
+        self.max_parallel
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+        let _ = self.cmd_tx.send(Cmd::Refill);
     }
 
     /// 当前活跃任务数（含已暂停驻留的）。
@@ -191,12 +210,9 @@ impl TaskManager {
         } else {
             engines::proxies_for(&engine_id, proxy_port)
         };
-        // 两层限速：全局（设置 global_limit_bps，0/缺失 = 不限）+ 任务级（任务记录覆盖）
-        let global_limit = setting("global_limit_bps")
-            .await
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|r| *r > 0)
-            .map(|r| std::sync::Arc::new(Limiter::new(r)));
+        // 两层限速：全局（共享实例，速率由 set_global_download_limit 运行时设定，0 = 不限）
+        // + 任务级（任务记录 limit_bps 覆盖，>0 才生效）
+        let global_limit = Some(self.global_limiter.clone());
         let task_limit = record
             .limit_bps
             .map(|v| v as u64)
@@ -216,8 +232,8 @@ impl TaskManager {
         })
     }
 
-    /// 按设置惰性创建共享 BT 会话。
-    async fn bt_engine(&self) -> Result<Arc<BtEngine>, String> {
+    /// 按设置惰性创建共享 BT 会话（应用内唯一入口，已存在的会话直接复用）。
+    pub async fn bt_engine(&self) -> Result<Arc<BtEngine>, String> {
         if let Some(e) = self.bt.get() {
             return Ok(e.clone());
         }
@@ -240,6 +256,13 @@ impl TaskManager {
         let engine = BtEngine::new(PathBuf::from(default_dir), port, enable_dht, enable_upnp)
             .await
             .map_err(|e| format!("BT 会话创建失败: {e}"))?;
+        // 会话级上传限速初值（B/s，0/缺失 = 不限）；之后可经 set_upload_limit 运行时调整
+        if let Some(bps) = self.setting_of("bt_upload_limit_bps").await.and_then(|s| s.parse::<u32>().ok()) {
+            engine.set_upload_limit(bps);
+        }
+        if let Some(bps) = self.setting_of("global_limit_bps").await.and_then(|s| s.parse::<u32>().ok()) {
+            engine.set_download_limit(bps);
+        }
         Ok(self.bt.get_or_init(move || async move { engine }).await.clone())
     }
 
@@ -346,6 +369,9 @@ impl TaskManager {
         match cmd {
             Cmd::Push(id) => {
                 self.inner.lock().unwrap().queue.push(id);
+                self.fill().await;
+            }
+            Cmd::Refill => {
                 self.fill().await;
             }
             Cmd::Pause(id) => {
@@ -492,7 +518,8 @@ impl TaskManager {
             let (can_start, next) = {
                 let inner = self.inner.lock().unwrap();
                 (
-                    inner.active.len() < self.max_parallel,
+                    inner.active.len()
+                        < self.max_parallel.load(std::sync::atomic::Ordering::Relaxed),
                     inner.queue.first().cloned(),
                 )
             };
@@ -689,6 +716,59 @@ mod tests {
             std::fs::read(save_path_of(&dir.to_string_lossy(), "cold.bin")).unwrap(),
             body
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：并行上限运行时调大后，排队任务立即补位（无需等前面的任务完成）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raising_max_parallel_refills_queue() {
+        let store = Store::open_memory().await.unwrap();
+        let body = vec![3u8; 32 * 1024];
+        // 每个请求延迟 400ms，保证调大上限时前一个任务仍在传输
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let url = serve_counting(6, body.clone(), false, 400, max_seen.clone()).await;
+        let dir = work_dir("refill");
+        let mgr = mgr(store.clone(), 1);
+        let a = mgr.enqueue(task_of("a.bin", url.clone(), &dir)).await.unwrap();
+        let b = mgr.enqueue(task_of("b.bin", url.clone(), &dir)).await.unwrap();
+        // A 已在传输；B 因上限 1 排队
+        wait_for(&store, |l| l.iter().any(|t| t.id == a && t.status == TaskStatus::Downloading), 30).await;
+        assert_eq!(store.get_task(&b).await.unwrap().unwrap().status, TaskStatus::Queued);
+
+        mgr.set_max_parallel(2);
+        let list = wait_for(&store, |l| l.iter().all(|t| t.status == TaskStatus::Completed), 60).await;
+        assert_eq!(list.len(), 2);
+        assert_eq!(max_seen.load(AtomicOrdering::SeqCst), 2, "调大后 B 应与 A 并发传输");
+        for name in ["a.bin", "b.bin"] {
+            assert_eq!(std::fs::read(save_path_of(&dir.to_string_lossy(), name)).unwrap(), body);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：全局下载限速对全部在传任务是同一个上限（共享限速器），而非每任务各一份。
+    /// 200KB/s、两任务各 150KB：总 300KB 超出桶容量 200KB，剩余 100KB 需 0.5s；
+    /// 若每任务各自一个桶，则各 150KB 都在容量内、瞬间完成。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn global_download_limit_is_shared_across_tasks() {
+        let store = Store::open_memory().await.unwrap();
+        let body = vec![4u8; 150 * 1024];
+        let url = serve_counting(4, body.clone(), false, 0, Arc::new(AtomicUsize::new(0))).await;
+        let dir = work_dir("global-limit");
+        let mgr = mgr(store.clone(), 2);
+        mgr.set_global_download_limit(200_000);
+        let start = std::time::Instant::now();
+        for name in ["a.bin", "b.bin"] {
+            mgr.enqueue(task_of(name, url.clone(), &dir)).await.unwrap();
+        }
+        wait_for(&store, |l| l.iter().all(|t| t.status == TaskStatus::Completed), 60).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(400),
+            "全局限速未约束任务总吞吐（仅 {elapsed:?}）"
+        );
+        for name in ["a.bin", "b.bin"] {
+            assert_eq!(std::fs::read(save_path_of(&dir.to_string_lossy(), name)).unwrap(), body);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

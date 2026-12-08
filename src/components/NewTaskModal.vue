@@ -18,8 +18,16 @@ const autoStart = ref(true);
 const useClash = ref(false);
 const batchUrls = ref('');
 const errorMsg = ref('');
+// 镜像源（可选，每行一个）：与主链接聚合多源下载同一文件
+const mirrors = ref('');
+// 预估大小探测状态（输入链接 600ms 防抖后经 HEAD 探测）
+const probeState = ref<'idle' | 'probing' | 'done' | 'fail'>('idle');
+const probeTotal = ref<number | null>(null);
 // fileName 当前值是否属于「自动推导」：自动值可被新链接覆盖，用户手动编辑过则保护
 const fileNameAuto = ref(true);
+
+let probeSeq = 0;
+let probeDebounce: ReturnType<typeof setTimeout> | null = null;
 
 watch(
   () => props.isOpen,
@@ -30,13 +38,44 @@ watch(
       url.value = '';
       fileName.value = '';
       fileNameAuto.value = true;
+      mirrors.value = '';
       batchUrls.value = '';
       savePath.value = store.settings.defaultSavePath;
       threads.value = store.settings.defaultThreads;
       errorMsg.value = '';
+      probeState.value = 'idle';
+      probeTotal.value = null;
     }
   },
 );
+
+// 预估大小 + 服务端建议文件名探测：仅常规链接 tab、http(s) 地址
+watch([url, tab], ([val, t]) => {
+  if (probeDebounce) clearTimeout(probeDebounce);
+  probeState.value = 'idle';
+  probeTotal.value = null;
+  if (!isTauri || t !== 'url' || !/^https?:\/\//i.test(val.trim())) return;
+  const seq = ++probeSeq;
+  probeDebounce = setTimeout(async () => {
+    probeState.value = 'probing';
+    try {
+      const meta = await api.probeUrl(val.trim(), useClash.value);
+      if (seq !== probeSeq) return; // 期间用户又改了链接：丢弃过期结果
+      if (meta) {
+        probeTotal.value = meta.total;
+        probeState.value = 'done';
+        // 服务端给出的真实文件名优先于 URL 推导（仅自动推导时回填）
+        if (fileNameAuto.value && meta.filename) {
+          fileName.value = meta.filename;
+        }
+      } else {
+        probeState.value = 'fail';
+      }
+    } catch {
+      if (seq === probeSeq) probeState.value = 'fail';
+    }
+  }, 600);
+});
 
 function handleUrlChange(val: string) {
   url.value = val;
@@ -49,6 +88,18 @@ function handleUrlChange(val: string) {
       fileNameAuto.value = true;
     }
   }
+}
+
+function formatSize(bytes: number | null): string {
+  if (bytes === null || bytes <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 async function pasteClipboard() {
@@ -116,9 +167,17 @@ async function submit() {
       (tab.value === 'magnet' ? 'BT_Magnet_Task' : url.value.split('?')[0].split('/').pop() || 'downloaded_package');
     const isTorrent = tab.value === 'magnet' || url.value.startsWith('magnet:') || name.endsWith('.torrent');
 
+    // 镜像源：每行一个，过滤空行/与主链接重复
+    const mirrorList = mirrors.value
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && l !== url.value.trim());
+    const uniqueMirrors = [...new Set(mirrorList)];
+
     await store.addTask({
       name,
       url: url.value.trim(),
+      mirrors: uniqueMirrors.length > 0 ? uniqueMirrors : undefined,
       threads: threads.value,
       savePath: savePath.value,
       isTorrent,
@@ -126,7 +185,9 @@ async function submit() {
       useClash: useClash.value,
     });
     store.addToast(
-      isTorrent ? `已成功创建 BT 任务: ${name}` : `已成功创建任务: ${name}${useClash.value ? '（经 Clash 代理）' : ''}`,
+      isTorrent
+        ? `已成功创建 BT 任务: ${name}`
+        : `已成功创建任务: ${name}${useClash.value ? '（经 Clash 代理）' : ''}${uniqueMirrors.length > 0 ? `（${uniqueMirrors.length + 1} 个镜像源）` : ''}`,
       'success',
     );
     emit('close');
@@ -224,6 +285,28 @@ async function submit() {
               class="h-9 w-full rounded-md border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 outline-none placeholder:text-slate-400 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100"
             />
           </div>
+
+          <!-- 预估大小 + 镜像源（仅常规链接） -->
+          <template v-if="tab === 'url'">
+            <p
+              v-if="probeState === 'probing'"
+              class="text-[11px] text-slate-400"
+            >正在探测资源大小…</p>
+            <p
+              v-else-if="probeState === 'done' && probeTotal"
+              class="text-[11px] text-slate-500 dark:text-slate-400"
+            >预估大小：<span class="font-mono font-semibold text-blue-600 dark:text-blue-400">{{ formatSize(probeTotal) }}</span></p>
+
+            <div class="space-y-1.5">
+              <label class="text-[11px] font-semibold text-slate-600 dark:text-slate-400">镜像源 (可选，每行一个)</label>
+              <textarea
+                v-model="mirrors"
+                rows="2"
+                placeholder="同一文件的备用地址，多个源并行加速下载"
+                class="w-full rounded-md border border-slate-200 bg-slate-50 p-2.5 font-mono text-xs text-slate-900 outline-none placeholder:text-slate-400 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100"
+              />
+            </div>
+          </template>
         </template>
 
         <div class="space-y-1.5">

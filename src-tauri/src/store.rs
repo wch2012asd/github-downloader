@@ -433,7 +433,7 @@ impl Store {
         Ok(())
     }
 
-    /// 更新任务可编辑字段（编辑功能：名称/目录/线程数/Clash 通道）。
+    /// 更新任务可编辑字段（编辑功能：名称/目录/线程数/Clash 通道/单任务限速）。
     pub async fn update_task_fields(
         &self,
         id: &str,
@@ -441,10 +441,12 @@ impl Store {
         save_dir: &str,
         segments: Option<i64>,
         use_clash: bool,
+        limit_bps: Option<i64>,
     ) -> sqlx::Result<()> {
         sqlx::query(
             r#"UPDATE tasks
-               SET name = ?2, save_dir = ?3, segments = COALESCE(?4, segments), use_clash = ?5
+               SET name = ?2, save_dir = ?3, segments = COALESCE(?4, segments), use_clash = ?5,
+                   limit_bps = COALESCE(?6, limit_bps)
                WHERE id = ?1"#,
         )
         .bind(id)
@@ -452,6 +454,7 @@ impl Store {
         .bind(save_dir)
         .bind(segments)
         .bind(use_clash)
+        .bind(limit_bps)
         .execute(&self.pool)
         .await?;
         Ok(())

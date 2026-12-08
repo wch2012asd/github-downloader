@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   globalDownloadLimit: 0,
   globalUploadLimit: 0,
   soundEnabled: true,
+  autoOpen: false,
   theme: 'dark',
   dhtEnabled: true,
   btPort: 6881,
@@ -31,8 +32,27 @@ const DEFAULT_SETTINGS: AppSettings = {
   browserTakeoverEnabled: true,
   browserTakeoverPort: 24556,
   browserTakeoverToken: '',
+  engine: 'direct',
+  ghproxyPrefix: 'https://ghproxy.net/',
+  kkgithubHost: 'https://kkgithub.com',
+  classifyEnabled: true,
+  categoryDirs: { archive: '', app: '', video: '', doc: '' },
   turtleMode: false,
 };
+
+// 完成提示音用的 AudioContext：不放 Pinia state（非序列化对象，避免被响应式代理）
+let audioCtx: AudioContext | null = null;
+
+// 日志落盘缓冲：低频日志攒批 1s 一批写后端文件，崩溃/重启后可读回
+let logBuf: string[] = [];
+let logTimer: ReturnType<typeof setTimeout> | null = null;
+function flushLogBuf() {
+  logTimer = null;
+  if (logBuf.length === 0) return;
+  const lines = logBuf;
+  logBuf = [];
+  api.appendLogLines(lines).catch(() => {});
+}
 
 const STATUS_MAP: Record<BackendTask['status'], DownloadTask['status']> = {
   queued: 'waiting',
@@ -170,6 +190,7 @@ export const useAppStore = defineStore('app', {
       this.initialized = true;
       this.addLog('极涌 VortexDL 多线程下载引擎内核初始化完成', 'info');
       if (isTauri) {
+        await this.restoreLogs();
         await this.loadFromBackend();
         await this.loadSettingsFromBackend();
         await api.subscribeEvents((tid, ev: BackendEvent) => this.onBackendEvent(tid, ev));
@@ -231,6 +252,20 @@ export const useAppStore = defineStore('app', {
             (raw.browser_takeover_enabled ?? 'true') === 'true',
           browserTakeoverPort: num('browser_takeover_port', this.settings.browserTakeoverPort),
           browserTakeoverToken: raw.browser_takeover_token ?? '',
+          engine: raw.engine || this.settings.engine,
+          ghproxyPrefix: raw.ghproxy_prefix || this.settings.ghproxyPrefix,
+          kkgithubHost: raw.kkgithub_host || this.settings.kkgithubHost,
+          maxConcurrent: num('max_concurrent', this.settings.maxConcurrent),
+          soundEnabled: (raw.sound_enabled ?? 'true') === 'true',
+          autoOpen: (raw.auto_open ?? 'false') === 'true',
+          globalUploadLimit: num('bt_upload_limit_bps', this.settings.globalUploadLimit * 1024) / 1024,
+          classifyEnabled: (raw.classify_enabled ?? 'true') === 'true',
+          categoryDirs: {
+            archive: raw.dir_archive ?? '',
+            app: raw.dir_app ?? '',
+            video: raw.dir_video ?? '',
+            doc: raw.dir_doc ?? '',
+          },
           theme: (raw.theme_dark ?? 'true') === 'false' ? 'light' : 'dark',
         };
         this.settings.turtleMode = this.settings.globalDownloadLimit === 1024;
@@ -342,7 +377,10 @@ export const useAppStore = defineStore('app', {
             if (idx >= 0) this.tasks[idx] = backendToTask(bt);
           })
           .catch(() => {});
-        if (!ev.Finished.ok && ev.Finished.reason) {
+        if (ev.Finished.ok) {
+          this.playDoneSound();
+          if (this.settings.autoOpen) api.openDir(tid).catch(() => {});
+        } else if (ev.Finished.reason) {
           this.addToast(`任务失败: ${ev.Finished.reason}`, 'error');
         }
       }
@@ -364,20 +402,86 @@ export const useAppStore = defineStore('app', {
     },
 
     addLog(message: string, level: EngineLog['level'] = 'info', taskId?: string) {
+      const ts = new Date();
       this.logs.unshift({
         id: Math.random().toString(36).substring(2, 9),
-        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        timestamp: ts.toLocaleTimeString('zh-CN', { hour12: false }),
         level,
         message,
         taskId,
       });
       if (this.logs.length > 200) this.logs.length = 200;
+      // 落盘（ISO 时间戳便于跨天检索；消息压成单行）
+      if (isTauri) {
+        logBuf.push(`${ts.toISOString()}\t${level}\t${message.replace(/[\r\n]+/g, ' ')}`);
+        logTimer ??= setTimeout(flushLogBuf, 1000);
+      }
+    },
+
+    /** 启动时读回日志尾部（文件旧→新 → 界面新在前）；解析失败的行跳过 */
+    async restoreLogs() {
+      if (!isTauri) return;
+      try {
+        const lines = await api.readLogTail(200);
+        const restored: EngineLog[] = [];
+        for (const line of lines) {
+          const [ts, lv, ...rest] = line.split('\t');
+          const message = rest.join('\t');
+          if (!ts || !lv || !message) continue;
+          if (lv !== 'info' && lv !== 'warn' && lv !== 'error' && lv !== 'debug') continue;
+          restored.push({
+            id: Math.random().toString(36).substring(2, 9),
+            timestamp: new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }),
+            level: lv,
+            message,
+          });
+        }
+        restored.reverse();
+        this.logs = [...restored, ...this.logs];
+      } catch {
+        // 读回失败不影响运行
+      }
     },
 
     addToast(text: string, type: ToastMessage['type'] = 'success') {
       const id = Math.random().toString(36).substring(2, 9);
       this.toasts.push({ id, type, text });
       setTimeout(() => this.dismissToast(id), 2800);
+    },
+
+    /** 完成提示音：Web Audio 合成的柔和双音（无音频依赖；音频不可用时静默跳过）。 */
+    playDoneSound() {
+      if (!this.settings.soundEnabled) return;
+      try {
+        const ctx = audioCtx ?? (audioCtx = new AudioContext());
+        if (ctx.state === 'suspended') void ctx.resume();
+        const t0 = ctx.currentTime;
+        [880, 1174.7].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          const start = t0 + i * 0.14;
+          osc.type = 'sine';
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(0, start);
+          gain.gain.linearRampToValueAtTime(0.12, start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.22);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(start);
+          osc.stop(start + 0.25);
+        });
+      } catch {
+        // 音频设备不可用：提示音非关键功能，忽略
+      }
+    },
+
+    /** 预热音频上下文：需在用户手势内调用一次，否则自动播放策略会拦截后续提示音。 */
+    prewarmAudio() {
+      try {
+        const ctx = audioCtx ?? (audioCtx = new AudioContext());
+        if (ctx.state === 'suspended') void ctx.resume();
+      } catch {
+        // 忽略
+      }
     },
 
     dismissToast(id: string) {
@@ -525,7 +629,7 @@ export const useAppStore = defineStore('app', {
           newId = await api.createBtTask({ source: payload.url, saveDir: payload.savePath ?? this.settings.defaultSavePath });
         } else {
           newId = await api.createHttpTask({
-            urls: [payload.url],
+            urls: [payload.url, ...(payload.mirrors ?? [])],
             name: payload.name,
             saveDir: payload.savePath ?? this.settings.defaultSavePath,
             segments: payload.threads ?? this.settings.defaultThreads,
@@ -583,8 +687,11 @@ export const useAppStore = defineStore('app', {
       try {
         if (partial.defaultSavePath !== undefined) await api.setSetting('save_dir', partial.defaultSavePath);
         if (partial.defaultThreads !== undefined) await api.setSetting('segments', String(partial.defaultThreads));
-        if (partial.globalDownloadLimit !== undefined)
-          await api.setSetting('global_limit_bps', String(Math.round(partial.globalDownloadLimit * 1024)));
+        if (partial.globalDownloadLimit !== undefined) {
+          // 走统一命令：对正在下载的任务立即生效（HTTP 共享限速器 + BT 会话）
+          const bps = Math.max(0, Math.round(partial.globalDownloadLimit * 1024));
+          await api.setGlobalDownloadLimit(bps);
+        }
         if (partial.theme !== undefined) await api.setSetting('theme_dark', String(partial.theme === 'dark'));
         if (partial.dhtEnabled !== undefined) await api.setSetting('bt_enable_dht', String(partial.dhtEnabled));
         if (partial.btPort !== undefined) await api.setSetting('bt_listen_port', String(partial.btPort));
@@ -595,6 +702,30 @@ export const useAppStore = defineStore('app', {
           await api.setSetting('browser_takeover_port', String(partial.browserTakeoverPort));
         if (partial.browserTakeoverToken !== undefined)
           await api.setSetting('browser_takeover_token', partial.browserTakeoverToken);
+        if (partial.engine !== undefined) await api.setSetting('engine', partial.engine);
+        if (partial.ghproxyPrefix !== undefined)
+          await api.setSetting('ghproxy_prefix', partial.ghproxyPrefix);
+        if (partial.kkgithubHost !== undefined)
+          await api.setSetting('kkgithub_host', partial.kkgithubHost);
+        if (partial.maxConcurrent !== undefined) {
+          const applied = await api.setMaxParallel(Math.max(1, Math.round(partial.maxConcurrent)));
+          this.settings.maxConcurrent = applied;
+        }
+        if (partial.soundEnabled !== undefined)
+          await api.setSetting('sound_enabled', String(partial.soundEnabled));
+        if (partial.autoOpen !== undefined) await api.setSetting('auto_open', String(partial.autoOpen));
+        if (partial.globalUploadLimit !== undefined) {
+          const bps = Math.max(0, Math.round(partial.globalUploadLimit * 1024));
+          await api.setBtUploadLimit(bps);
+        }
+        if (partial.classifyEnabled !== undefined)
+          await api.setSetting('classify_enabled', String(partial.classifyEnabled));
+        if (partial.categoryDirs !== undefined) {
+          await api.setSetting('dir_archive', partial.categoryDirs.archive);
+          await api.setSetting('dir_app', partial.categoryDirs.app);
+          await api.setSetting('dir_video', partial.categoryDirs.video);
+          await api.setSetting('dir_doc', partial.categoryDirs.doc);
+        }
       } catch (e) {
         this.addToast(`设置保存失败: ${String(e)}`, 'error');
       }
@@ -604,7 +735,7 @@ export const useAppStore = defineStore('app', {
       const next = !this.settings.turtleMode;
       this.settings.turtleMode = next;
       this.addLog(next ? '乌龟限速模式已开启 (全局限速 1 MB/s)' : '乌龟限速模式已关闭 (全速下载)', 'warn');
-      if (isTauri) await api.setSetting('global_limit_bps', next ? '1048576' : '0');
+      if (isTauri) await api.setGlobalDownloadLimit(next ? 1_048_576 : 0);
     },
   },
 });

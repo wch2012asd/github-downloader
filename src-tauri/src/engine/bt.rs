@@ -71,6 +71,20 @@ impl BtEngine {
         Ok(Arc::new(Self { session }))
     }
 
+    /// 会话级上传限速（B/s；0 = 不限）。运行时即时生效，作用于全部 BT 任务的上传通道。
+    pub fn set_upload_limit(&self, bps: u32) {
+        self.session
+            .ratelimits
+            .set_upload_bps(std::num::NonZeroU32::new(bps));
+    }
+
+    /// 会话级下载限速（B/s；0 = 不限）。运行时即时生效，约束全部 BT 任务的下载总速率。
+    pub fn set_download_limit(&self, bps: u32) {
+        self.session
+            .ratelimits
+            .set_download_bps(std::num::NonZeroU32::new(bps));
+    }
+
     /// 从磁力/种子路径添加任务并返回句柄；重复添加返回已存在句柄。
     pub async fn add(
         &self,

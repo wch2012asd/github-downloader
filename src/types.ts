@@ -76,6 +76,8 @@ export interface AppSettings {
   globalDownloadLimit: number; // KB/s，0 = 不限
   globalUploadLimit: number; // KB/s
   soundEnabled: boolean;
+  /** 下载完成后自动打开所在文件夹 */
+  autoOpen: boolean;
   theme: 'dark' | 'light';
   dhtEnabled: boolean;
   btPort: number;
@@ -83,6 +85,14 @@ export interface AppSettings {
   browserTakeoverEnabled: boolean;
   browserTakeoverPort: number;
   browserTakeoverToken: string;
+  /** GitHub 加速通道 id：clash / ghproxy / kkgithub / moeyy / direct */
+  engine: string;
+  ghproxyPrefix: string;
+  kkgithubHost: string;
+  /** 按扩展名自动分类到各自目录 */
+  classifyEnabled: boolean;
+  /** 各分类的保存目录（空 = 使用默认下载目录）；键与后端 classify 规则 id 一致 */
+  categoryDirs: { archive: string; app: string; video: string; doc: string };
   turtleMode: boolean;
 }
 
@@ -111,4 +121,6 @@ export interface NewTaskPayload {
   autoStart?: boolean;
   useClash?: boolean;
   limitBps?: number;
+  /** 镜像源 URL 列表（与主链接聚合下载同一文件） */
+  mirrors?: string[];
 }

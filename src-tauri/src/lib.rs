@@ -24,6 +24,8 @@ pub struct AppState {
     pub manager: Arc<TaskManager>,
     /// BT 会话槽：与 TaskManager 共用，保证应用只有一个 BT 会话
     pub bt: OnceCell<Arc<BtEngine>>,
+    /// 数据目录（日志落盘等派生文件的基础路径）
+    pub data_dir: PathBuf,
 }
 
 impl AppState {
@@ -32,51 +34,32 @@ impl AppState {
         std::fs::create_dir_all(data_dir)?;
         let store = Store::open(&data_dir.join("vortexdl.db")).await?;
         store.reset_stale_downloading().await?;
-        let manager = TaskManager::new(store.clone(), 3, OnceCell::new());
+        // 并行上限取设置（默认 3；设置页可运行时调整）
+        let max_parallel = store
+            .get_setting("max_concurrent")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(3);
+        let manager = TaskManager::new(store.clone(), max_parallel, OnceCell::new());
+        // 全局下载限速初值（0/缺失 = 不限）：共享限速器建好后立即按设置设定
+        let global_limit = store
+            .get_setting("global_limit_bps")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        manager.set_global_download_limit(global_limit);
         let bt = manager.bt_slot();
-        Ok(Arc::new(Self { store, manager, bt }))
+        Ok(Arc::new(Self { store, manager, bt, data_dir: data_dir.to_path_buf() }))
     }
 
-    /// 惰性创建 BT 会话（读设置）。
+    /// 惰性创建 BT 会话：统一委托管理器（应用内唯一创建入口，避免两处各建一份初始化逻辑）。
     pub async fn bt_engine(&self) -> Result<Arc<BtEngine>, String> {
-        if let Some(e) = self.bt.get() {
-            return Ok(e.clone());
-        }
-        let default_dir = self
-            .store
-            .get_setting("save_dir")
-            .await
-            .ok()
-            .flatten()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| ".".into());
-        let port = self
-            .store
-            .get_setting("bt_listen_port")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u16>().ok());
-        let enable_dht = self
-            .store
-            .get_setting("bt_enable_dht")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<bool>().ok())
-            .unwrap_or(true);
-        let enable_upnp = self
-            .store
-            .get_setting("bt_enable_upnp")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<bool>().ok())
-            .unwrap_or(true);
-        let engine = BtEngine::new(PathBuf::from(default_dir), port, enable_dht, enable_upnp)
-            .await
-            .map_err(|e| format!("BT 会话创建失败: {e}"))?;
-        Ok(self.bt.get_or_init(move || async move { engine }).await.clone())
+        self.manager.bt_engine().await
     }
 }
 
@@ -103,6 +86,9 @@ pub fn default_settings() -> std::collections::HashMap<String, String> {
     m.insert("browser_takeover_enabled".into(), "true".into());
     m.insert("browser_takeover_port".into(), "24556".into());
     m.insert("browser_takeover_token".into(), String::new());
+    m.insert("max_concurrent".into(), "3".into());
+    m.insert("sound_enabled".into(), "true".into());
+    m.insert("bt_upload_limit_bps".into(), "0".into());
     m
 }
 
@@ -257,6 +243,14 @@ pub fn run() {
             commands::subscribe_events,
             commands::detect_clash_port,
             commands::test_clash_proxy,
+            commands::measure_channels,
+            commands::set_max_parallel,
+            commands::set_global_download_limit,
+            commands::set_bt_upload_limit,
+            commands::probe_url,
+            commands::append_log_lines,
+            commands::read_log_tail,
+            commands::save_text_file,
         ])
         .run(tauri::generate_context!())
         .expect("VortexDL 启动失败");
