@@ -2,6 +2,7 @@
 // 外壳：标题栏 → 流速中枢仪表台 → 任务流列表 → 状态栏 → 弹窗族 → Toast
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useAppStore } from './stores/app';
+import { isTauri } from './lib/bridge';
 import TitleBar from './components/TitleBar.vue';
 import FlowSpeedDial from './components/FlowSpeedDial.vue';
 import TaskStreamDeck from './components/TaskStreamDeck.vue';
@@ -17,6 +18,14 @@ const isNewTaskOpen = ref(false);
 const isSettingsOpen = ref(false);
 const isLogsOpen = ref(false);
 const isAboutOpen = ref(false);
+// 浏览器接管送来的链接：打开「新建任务」并预填，等用户确认后才下载
+const newTaskPrefill = ref<{ url: string; fileName: string } | null>(null);
+let unlistenTakeover: (() => void) | null = null;
+
+function openNewTask() {
+  newTaskPrefill.value = null;
+  isNewTaskOpen.value = true;
+}
 
 function onKeydown(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey;
@@ -32,7 +41,7 @@ function onKeydown(e: KeyboardEvent) {
   const k = e.key.toLowerCase();
   if (k === 'n') {
     e.preventDefault();
-    isNewTaskOpen.value = true;
+    openNewTask();
   } else if (e.key === ',') {
     e.preventDefault();
     isSettingsOpen.value = true;
@@ -48,15 +57,28 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('keydown', onKeydown);
   // 桌面应用：全局屏蔽 WebView 默认右键菜单（任务卡自带自定义右键菜单）
   window.addEventListener('contextmenu', (e) => e.preventDefault());
   // 首次交互预热音频上下文（自动播放策略要求播放提示音前存在用户手势）
   window.addEventListener('pointerdown', () => store.prewarmAudio(), { once: true });
   store.init();
+  if (isTauri) {
+    const { listen } = await import('@tauri-apps/api/event');
+    unlistenTakeover = await listen<{ url: string; fileName: string }>(
+      'takeover:new-task',
+      (e) => {
+        newTaskPrefill.value = e.payload;
+        isNewTaskOpen.value = true;
+      },
+    );
+  }
 });
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  unlistenTakeover?.();
+});
 </script>
 
 <template>
@@ -66,7 +88,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
     <TitleBar
       v-model:search-query="store.searchQuery"
       :match-count="store.filteredTasks.length"
-      @new-task="isNewTaskOpen = true"
+      @new-task="openNewTask"
       @open-settings="isSettingsOpen = true"
       @open-logs="isLogsOpen = true"
       @open-about="isAboutOpen = true"
@@ -75,7 +97,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
       @clear-completed="store.clearCompleted()"
     />
 
-    <FlowSpeedDial :on-new-task="() => (isNewTaskOpen = true)" />
+    <FlowSpeedDial :on-new-task="openNewTask" />
 
     <TaskStreamDeck />
 
@@ -87,7 +109,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
       :dht-nodes="store.dhtNodes ?? undefined"
     />
 
-    <NewTaskModal :is-open="isNewTaskOpen" @close="isNewTaskOpen = false" />
+    <NewTaskModal
+      :is-open="isNewTaskOpen"
+      :prefill="newTaskPrefill"
+      @close="
+        isNewTaskOpen = false;
+        newTaskPrefill = null;
+      "
+    />
     <SettingsModal :is-open="isSettingsOpen" @close="isSettingsOpen = false" />
     <LogsModal :is-open="isLogsOpen" @close="isLogsOpen = false" @clear-logs="store.logs = []" />
     <AboutModal :is-open="isAboutOpen" @close="isAboutOpen = false" />

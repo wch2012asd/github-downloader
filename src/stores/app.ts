@@ -128,6 +128,8 @@ function backendToTask(bt: BackendTask): DownloadTask {
 export const useAppStore = defineStore('app', {
   state: () => ({
     tasks: [] as DownloadTask[],
+    /** 落地文件已不在磁盘上的任务 id（启动、回到前台、操作失败时校验） */
+    missingFileIds: [] as string[],
     settings: { ...DEFAULT_SETTINGS },
     logs: [] as EngineLog[],
     speedHistory: Array(40).fill(0) as number[],
@@ -194,6 +196,13 @@ export const useAppStore = defineStore('app', {
         await this.loadFromBackend();
         await this.loadSettingsFromBackend();
         await api.subscribeEvents((tid, ev: BackendEvent) => this.onBackendEvent(tid, ev));
+        this.startMissingFileWatcher();
+        // 回到前台时立刻重查一次（巡检之外的即时补充）；注册失败不影响巡检
+        void api
+          .onWindowFocus((focused) => {
+            if (focused) void this.checkMissingFiles();
+          })
+          .catch(() => {});
         this.addLog('已连接本地下载内核（Tauri IPC）', 'info');
         this.startClashWatcher();
       } else {
@@ -396,6 +405,13 @@ export const useAppStore = defineStore('app', {
       }, 500);
     },
 
+    /** 文件存在性巡检：立即一次 + 每 20s 复检。
+     *  只对已完成任务做 stat，开销可忽略；不依赖窗口焦点事件，也不做目录监听。 */
+    startMissingFileWatcher() {
+      void this.checkMissingFiles();
+      setInterval(() => void this.checkMissingFiles(), 20000);
+    },
+
     applyTheme() {
       if (this.settings.theme === 'dark') document.documentElement.classList.add('dark');
       else document.documentElement.classList.remove('dark');
@@ -521,8 +537,25 @@ export const useAppStore = defineStore('app', {
       try {
         await api.openFile(id);
       } catch (e) {
+        // 打不开多半是文件已被删除/移动：就地标记，不必等下一次校验
+        if (!this.missingFileIds.includes(id)) this.missingFileIds.push(id);
         this.addToast(`${String(e)}，已改为打开所在文件夹`, 'info');
         await this.openFolder(id);
+      }
+    },
+
+    /** 校验已完成任务的落地文件是否还在（只做 stat，可频繁调用） */
+    async checkMissingFiles() {
+      if (!isTauri) return;
+      try {
+        const ids = await api.checkMissingFiles();
+        const added = ids.filter((id) => !this.missingFileIds.includes(id));
+        this.missingFileIds = ids;
+        if (added.length > 0) {
+          this.addLog(`检测到 ${added.length} 个任务的落地文件已不存在`, 'warn');
+        }
+      } catch {
+        // 校验失败不影响主流程
       }
     },
 

@@ -4,7 +4,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   Play, Pause, RotateCw, FolderOpen, Trash2, Copy, ChevronDown, ChevronUp,
   CheckCircle2, Check, Film, Archive, Package, FileText, Magnet, Archive as ArchiveIcon,
-  ShieldCheck, Pencil,
+  ShieldCheck, Pencil, FileWarning,
 } from 'lucide-vue-next';
 import EditTaskModal from './EditTaskModal.vue';
 import { useAppStore } from '../stores/app';
@@ -201,6 +201,13 @@ async function copyHash(hash: string) {
                   :title="`经 Clash 本地代理 127.0.0.1:${store.settings.proxyPort} 下载`"
                 >
                   <ShieldCheck class="h-2.5 w-2.5" /> Clash
+                </span>
+                <span
+                  v-if="store.missingFileIds.includes(task.id)"
+                  class="flex items-center gap-0.5 rounded-md border border-rose-500/30 bg-rose-500/15 px-1.5 py-0.2 font-mono text-[9px] font-semibold text-rose-600 dark:text-rose-400"
+                  title="落地文件已不在磁盘上（可能被删除或移动），需要重新下载"
+                >
+                  <FileWarning class="h-2.5 w-2.5" /> 文件缺失
                 </span>
               </div>
               <div class="mt-1 flex items-center gap-2 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">

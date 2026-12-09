@@ -355,6 +355,23 @@ fn delete_task_artifacts(save_dir: &Path, name: &str) {
     }
 }
 
+/// 启动时校验：已完成任务的落地文件是否还在，返回已缺失的任务 id。
+///
+/// 文件可能被用户手工删除/移动，列表需要能标出来，否则「打开文件」只有点下去才知道。
+#[tauri::command]
+pub async fn check_missing_files(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+    let tasks = state.store.list_tasks().await.map_err(|e| e.to_string())?;
+    Ok(tasks
+        .into_iter()
+        .filter(|t| matches!(t.status, store::TaskStatus::Completed))
+        .filter(|t| {
+            let path = Path::new(&t.save_dir).join(&t.name);
+            !path.exists()
+        })
+        .map(|t| t.id)
+        .collect())
+}
+
 /// 用系统默认程序打开任务文件；文件不存在时返回错误（前端回退打开目录）。
 #[tauri::command]
 pub async fn open_task_file(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
@@ -366,7 +383,7 @@ pub async fn open_task_file(state: State<'_, Arc<AppState>>, id: String) -> Resu
         .ok_or_else(|| "任务不存在".to_string())?;
     let path = Path::new(&t.save_dir).join(&t.name);
     if !path.is_file() {
-        return Err("文件尚未下载完成".into());
+        return Err("文件不存在（尚未下载完成，或已被删除/移动）".into());
     }
     #[cfg(windows)]
     {

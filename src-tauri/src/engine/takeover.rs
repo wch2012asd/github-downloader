@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tauri::{Emitter, Manager};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -30,7 +31,11 @@ pub async fn ensure_token(state: &Arc<AppState>) -> String {
 }
 
 /// 启动接管监听（应用启动时调用一次；端口改动需重启）。
-pub async fn run_listener(state: Arc<AppState>, port: u16) -> std::io::Result<()> {
+pub async fn run_listener(
+    state: Arc<AppState>,
+    port: u16,
+    app: tauri::AppHandle,
+) -> std::io::Result<()> {
     ensure_token(&state).await;
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     loop {
@@ -38,8 +43,9 @@ pub async fn run_listener(state: Arc<AppState>, port: u16) -> std::io::Result<()
             break;
         };
         let st = state.clone();
+        let app = app.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(st, stream).await {
+            if let Err(e) = handle_conn(st, app, stream).await {
                 eprintln!("[takeover] 请求处理失败: {e}");
             }
         });
@@ -47,7 +53,11 @@ pub async fn run_listener(state: Arc<AppState>, port: u16) -> std::io::Result<()
     Ok(())
 }
 
-async fn handle_conn(state: Arc<AppState>, stream: TcpStream) -> std::io::Result<()> {
+async fn handle_conn(
+    state: Arc<AppState>,
+    app: tauri::AppHandle,
+    stream: TcpStream,
+) -> std::io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut buf = tokio::io::BufReader::new(&mut reader);
@@ -85,23 +95,30 @@ async fn handle_conn(state: Arc<AppState>, stream: TcpStream) -> std::io::Result
 
     let is_post = first.starts_with("POST ");
     let path = first.split_whitespace().nth(1).unwrap_or("");
+    let bad = |e: String| {
+        (
+            "400 Bad Request",
+            format!(
+                r#"{{"ok":false,"error":{}}}"#,
+                serde_json::to_string(&e).unwrap_or_default()
+            ),
+        )
+    };
     let (status, payload) = if !is_post || !token_ok {
         (
             "403 Forbidden",
             r#"{"ok":false,"error":"未授权的接管请求"}"#.to_string(),
         )
-    } else {
-        let outcome = if path.starts_with("/api/upload") {
-            handle_upload(state, path, body).await
-        } else {
-            handle_download(state, &String::from_utf8_lossy(&body)).await
-        };
-        match outcome {
+    } else if path.starts_with("/api/upload") {
+        match handle_upload(state.clone(), path, body).await {
             Ok(id) => ("200 OK", format!(r#"{{"ok":true,"id":"{id}"}}"#)),
-            Err(e) => (
-                "400 Bad Request",
-                format!(r#"{{"ok":false,"error":{}}}"#, serde_json::to_string(&e).unwrap_or_default()),
-            ),
+            Err(e) => bad(e),
+        }
+    } else {
+        match handle_download(state.clone(), app.clone(), &String::from_utf8_lossy(&body)).await {
+            // pending=true 表示已交给界面等用户确认（不是已入队）
+            Ok(()) => ("200 OK", r#"{"ok":true,"pending":true}"#.to_string()),
+            Err(e) => bad(e),
         }
     };
 
@@ -112,11 +129,37 @@ async fn handle_conn(state: Arc<AppState>, stream: TcpStream) -> std::io::Result
     writer.write_all(head.as_bytes()).await?;
     writer.write_all(payload.as_bytes()).await?;
     writer.flush().await?;
+    // 这条链路此前没有任何可观测点，出问题时无法判断扩展是否发起、在哪一步被拒，
+    // 所以每个请求都留一行（logs/takeover.log）。
+    log_takeover(
+        &state,
+        &format!("{} token_ok={} -> {status} {payload}", path.trim(), token_ok),
+    );
     Ok(())
 }
 
-/// 处理接管下载：落库入队（保存目录/线程数走设置默认）。
-async fn handle_download(state: Arc<AppState>, body: &str) -> Result<String, String> {
+/// 追加一行接管日志到 `logs/takeover.log`（失败静默：日志不能影响接管本身）。
+fn log_takeover(state: &Arc<AppState>, line: &str) {
+    use std::io::Write;
+    let path = state.data_dir.join("logs").join("takeover.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{ts} {line}");
+    }
+}
+
+/// 处理接管下载：把链接交给界面弹「新建任务」确认，不直接入队。
+async fn handle_download(
+    state: Arc<AppState>,
+    app: tauri::AppHandle,
+    body: &str,
+) -> Result<(), String> {
     #[derive(serde::Deserialize)]
     struct Payload {
         url: String,
@@ -128,17 +171,11 @@ async fn handle_download(state: Arc<AppState>, body: &str) -> Result<String, Str
     if p.url.trim().is_empty() {
         return Err("url 不能为空".into());
     }
-    let save_dir = save_dir_of(&state).await;
-    let segments = state
-        .store
-        .get_setting("segments")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(crate::core::config::DEFAULT_SEGMENTS as u32);
+    if !takeover_enabled(&state).await {
+        return Err("浏览器接管已在设置中关闭".into());
+    }
     // onCreated 时刻 filename 可能是空串或完整绝对路径：
-    // 空串回退 URL 推导；绝对路径只取文件名段，否则 join 会覆盖 save_dir
+    // 空串回退 URL 推导；绝对路径只取文件名段
     let name = p
         .filename
         .as_deref()
@@ -159,24 +196,18 @@ async fn handle_download(state: Arc<AppState>, body: &str) -> Result<String, Str
                 .to_string()
         });
 
-    if !takeover_enabled(&state).await {
-        return Err("浏览器接管已在设置中关闭".into());
+    // 不直接入队：把链接交给界面弹「新建任务」，由用户确认文件名/目录后再开始（迅雷式）。
+    // 浏览器侧那份由扩展在收到 200 后取消。
+    app.emit(
+        "takeover:new-task",
+        serde_json::json!({ "url": p.url, "fileName": name }),
+    )
+    .map_err(|e| format!("通知界面失败: {e}"))?;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.set_focus();
     }
-
-    state
-        .manager
-        .enqueue(NewTask {
-            kind: TaskKind::Http,
-            name,
-            save_dir,
-            category: String::new(),
-            urls: vec![p.url],
-            segments: Some(segments),
-            limit_bps: None,
-            use_clash: false,
-        })
-        .await
-        .map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// 处理 blob 等页面内存文件的上传：字节已随请求体送达，直接落盘并补一条已完成记录。

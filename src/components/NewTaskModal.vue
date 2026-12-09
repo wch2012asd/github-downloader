@@ -5,7 +5,10 @@ import { Clipboard, Download, Folder, Link2, ListPlus, Magnet, X } from 'lucide-
 import { useAppStore } from '../stores/app';
 import { api, isTauri } from '../lib/bridge';
 
-const props = defineProps<{ isOpen: boolean }>();
+const props = defineProps<{
+  isOpen: boolean;
+  prefill?: { url: string; fileName: string } | null;
+}>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
 const store = useAppStore();
@@ -29,28 +32,47 @@ const fileNameAuto = ref(true);
 let probeSeq = 0;
 let probeDebounce: ReturnType<typeof setTimeout> | null = null;
 
+/** 链接末段的文件名（去查询串/锚点并解码）；无末段时为空串 */
+function urlBaseName(u: string): string {
+  const clean = u.split('?')[0].split('#')[0];
+  const last = clean.split('/').pop() ?? '';
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
 watch(
   () => props.isOpen,
   (open) => {
-    if (open) {
-      // 每次打开重置表单（上次的链接/文件名不能残留，否则自动取名逻辑被旧值挡住）
-      tab.value = 'url';
-      url.value = '';
-      fileName.value = '';
-      fileNameAuto.value = true;
-      mirrors.value = '';
-      batchUrls.value = '';
-      savePath.value = store.settings.defaultSavePath;
-      threads.value = store.settings.defaultThreads;
-      errorMsg.value = '';
-      probeState.value = 'idle';
-      probeTotal.value = null;
+    if (!open) return;
+    // 每次打开重置表单（上次的链接/文件名不能残留，否则自动取名逻辑被旧值挡住）
+    tab.value = 'url';
+    url.value = '';
+    fileName.value = '';
+    fileNameAuto.value = true;
+    mirrors.value = '';
+    batchUrls.value = '';
+    savePath.value = store.settings.defaultSavePath;
+    threads.value = store.settings.defaultThreads;
+    errorMsg.value = '';
+    probeState.value = 'idle';
+    probeTotal.value = null;
+    // 浏览器接管送来：预填链接与文件名，由用户确认后再下载。
+    // 预填名若与链接末段相同，说明只是从 URL 猜的（GitHub release-assets 这类链接
+    // 末段是 GUID，真名在 Content-Disposition 里），保持"自动"让探测结果纠正它。
+    if (props.prefill) {
+      url.value = props.prefill.url;
+      fileName.value = props.prefill.fileName;
+      fileNameAuto.value = props.prefill.fileName === urlBaseName(props.prefill.url);
     }
   },
 );
 
 // 预估大小 + 服务端建议文件名探测：仅常规链接 tab、http(s) 地址
-watch([url, tab], ([val, t]) => {
+// 勾选 Clash 也重新探测：需要代理的站点（如 GitHub）直连拿不到真文件名
+watch([url, tab, useClash], ([val, t]) => {
   if (probeDebounce) clearTimeout(probeDebounce);
   probeState.value = 'idle';
   probeTotal.value = null;

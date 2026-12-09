@@ -198,6 +198,41 @@ pub async fn run_smoke_headless(url: String, out: Option<PathBuf>) -> i32 {
 
 // ────────────────────────── Tauri 应用装配 ──────────────────────────
 
+/// 把 panic 落盘到 `logs/panic.log`：位置 + 消息 + 回溯。
+///
+/// release 构建是 windows 子系统，stderr 无处可去，不装这个钩子就完全查不到崩溃原因。
+fn install_panic_log(log_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::create_dir_all(&log_dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<非字符串 panic>".to_string());
+        let body = format!(
+            "{ts} panic at {loc}\n{msg}\n{}\n----\n",
+            std::backtrace::Backtrace::force_capture()
+        );
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("panic.log"))
+        {
+            let _ = f.write_all(body.as_bytes());
+        }
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -213,13 +248,20 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
             let dir = app.path().app_data_dir()?;
+            // release 版是 windows 子系统、没有控制台，panic 会被静默丢弃，
+            // 表现为界面突然消失且日志无任何记录。先装上落盘钩子再初始化状态。
+            install_panic_log(dir.join("logs"));
             let state = tauri::async_runtime::block_on(AppState::open(&dir))
                 .map_err(|e| anyhow::anyhow!("应用状态初始化失败: {e}"))?;
             app.manage(state.clone());
             // 浏览器接管监听（127.0.0.1，端口走设置，默认 24556）
+            let app_handle_for_takeover = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let port = engine::takeover::takeover_port(&state).await;
-                if let Err(e) = engine::takeover::run_listener(state.clone(), port).await {
+                let handle = app_handle_for_takeover.clone();
+                if let Err(e) =
+                    engine::takeover::run_listener(state.clone(), port, handle.clone()).await
+                {
                     eprintln!("[takeover] 监听启动失败: {e}");
                 }
             });
@@ -237,6 +279,7 @@ pub fn run() {
             commands::remove_task,
             commands::open_task_dir,
             commands::open_task_file,
+            commands::check_missing_files,
             commands::get_settings,
             commands::set_setting,
             commands::import_v2_config,

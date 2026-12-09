@@ -92,6 +92,16 @@ export const api = {
   openFile(id: string): Promise<void> {
     return invoke('open_task_file', { id });
   },
+  /** 已完成任务的落地文件是否还在；返回已缺失的任务 id */
+  checkMissingFiles(): Promise<string[]> {
+    return invoke('check_missing_files');
+  },
+  /** 窗口获得/失去焦点（用于回到前台时重查文件是否还在） */
+  async onWindowFocus(handler: (focused: boolean) => void): Promise<() => void> {
+    const win = await api.getWindow();
+    if (!win) return () => {};
+    return win.onFocusChanged(({ payload }) => handler(payload));
+  },
   async getSettings(): Promise<Record<string, string>> {
     return invoke('get_settings');
   },

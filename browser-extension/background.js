@@ -7,44 +7,29 @@ chrome.downloads.onCreated.addListener((item) => {
   const u = item.finalUrl || item.url || '';
   // data: 是超链接内联数据，无边界的文件语义，保持浏览器下载
   if (u.startsWith('data:')) return;
-  // 先暂停再转发：小文件可能在转发完成前下完，导致取消竞态失败、两边各存一份
-  chrome.downloads.pause(item.id).catch(() => {});
-  if (u.startsWith('blob:')) {
-    interceptBlob(item);
-  } else {
-    interceptUrl(item);
-  }
+  intercept(item, u);
 });
 
-// 普通网络下载：直接转发 URL，由桌面端多线程下载
-async function interceptUrl(item) {
+// 先暂停再转发：小文件可能在转发完成前下完，导致取消竞态失败、两边各存一份。
+// 转发任何一步失败都只走 finish(false)：接管是增值功能，绝不能把浏览器默认下载卡在暂停态。
+async function intercept(item, url) {
+  let forwarded = false;
   try {
+    await chrome.downloads.pause(item.id).catch(() => {});
     const { port, token } = await chrome.storage.local.get(DEFAULTS);
-    const ok = await forwardUrl(item.finalUrl || item.url, item.filename, port, token);
-    await finalize(item, ok);
+    forwarded = url.startsWith('blob:')
+      ? await interceptBlob(item, port, token)
+      : await forwardUrl(url, item.filename, port, token);
   } catch {
-    await finalize(item, false);
+    forwarded = false;
   }
+  await finish(item, forwarded);
 }
 
-// 页面内存下载：内容脚本读取 blob 字节回传，再整体上传给桌面端落盘
-async function interceptBlob(item) {
-  if (item.tabId === undefined || item.tabId < 0) return finalize(item, false);
-  try {
-    const grabbed = await grabBlobFromTab(item);
-    const { port, token } = await chrome.storage.local.get(DEFAULTS);
-    const name = grabbed.name || baseName(item.filename) || 'download.bin';
-    const ok = await forwardBlob(grabbed.parts, name, port, token);
-    await finalize(item, ok);
-  } catch {
-    await finalize(item, false);
-  }
-}
-
-async function finalize(item, ok) {
-  flash(ok ? '✓' : '!', ok ? '#16a34a' : '#dc2626');
-  if (!ok) {
+async function finish(item, forwarded) {
+  if (!forwarded) {
     await chrome.downloads.resume(item.id).catch(() => {});
+    flash(false);
     return;
   }
   // 转交成功：清掉浏览器侧副本与下载列表记录。
@@ -52,8 +37,10 @@ async function finalize(item, ok) {
   await chrome.downloads.cancel(item.id).catch(() => {});
   await chrome.downloads.removeFile(item.id).catch(() => {});
   await chrome.downloads.erase({ id: item.id }).catch(() => {});
+  flash(true);
 }
 
+// 普通网络下载：直接转发 URL，由桌面端多线程下载
 async function forwardUrl(url, filename, port, token) {
   const r = await fetch(`http://127.0.0.1:${port}/api/download`, {
     method: 'POST',
@@ -64,8 +51,12 @@ async function forwardUrl(url, filename, port, token) {
   return !!(r.ok && data.ok);
 }
 
-async function forwardBlob(parts, name, port, token) {
-  const body = new Blob(parts.map(base64ToBytes));
+// 页面内存下载：内容脚本读取 blob 字节回传，再整体上传给桌面端落盘
+async function interceptBlob(item, port, token) {
+  if (item.tabId === undefined || item.tabId < 0) return false;
+  const grabbed = await grabBlobFromTab(item);
+  const name = grabbed.name || baseName(item.filename) || 'download.bin';
+  const body = new Blob(grabbed.parts.map(base64ToBytes));
   const r = await fetch(
     `http://127.0.0.1:${port}/api/upload?name=${encodeURIComponent(name)}`,
     { method: 'POST', headers: { 'X-Token': token }, body }
@@ -126,7 +117,12 @@ function baseName(p) {
   return s.slice(s.lastIndexOf('/') + 1);
 }
 
-function flash(text, color) {
-  chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color });
+// 角标只是给用户看的反馈，任何失败都不能中断接管流程
+function flash(ok) {
+  try {
+    chrome.action.setBadgeText({ text: ok ? '✓' : '!' }).catch(() => {});
+    chrome.action
+      .setBadgeBackgroundColor({ color: ok ? '#16a34a' : '#dc2626' })
+      .catch(() => {});
+  } catch {}
 }
