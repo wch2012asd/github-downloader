@@ -46,12 +46,14 @@ pub enum LogLevel {
 }
 
 /// 进度快照（500ms 节流由下载循环保证）。
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Progress {
     pub downloaded: u64,
     pub total: u64,
     pub speed_bps: f64,
     pub pct: f64,
+    /// 各分段已写字节（按分段顺序；单线程下载时为整文件）
+    pub segments: Vec<u64>,
 }
 
 /// 任务事件：引擎 → 上层（管理器/界面）。
@@ -63,6 +65,10 @@ pub enum TaskEvent {
     BtProgress(crate::engine::bt::BtProgress),
     /// 状态迁移广播（管理器在每次落库时同步发出）
     Status(String),
+    /// BT 任务拿到种子元数据后的真实名称（覆盖创建时用的 .torrent 文件名）
+    NameResolved(String),
+    /// BT 任务落盘相对路径（种子内部的文件/目录名，通常 ≠ 任务显示名）
+    RelPathResolved(String),
     Finished { ok: bool, reason: String },
 }
 
@@ -610,6 +616,7 @@ async fn run_single(
                             total: existing,
                             speed_bps: 0.0,
                             pct: 100.0,
+                segments: Vec::new(),
                         }));
                         return Ok(());
                     }
@@ -675,6 +682,7 @@ async fn run_single(
                             total,
                             speed_bps: speed,
                             pct: pct_of(downloaded, total),
+                segments: Vec::new(),
                         }));
                         last_tick = Instant::now();
                         last_bytes = downloaded;
@@ -711,6 +719,7 @@ async fn run_single(
                     total: total.max(downloaded),
                     speed_bps: 0.0,
                     pct,
+                segments: Vec::new(),
                 }));
                 log_evt(
                     tx,
@@ -1286,11 +1295,17 @@ async fn run_segmented(
                                 ema_speed * 0.6 + inst * 0.4
                             };
                         }
+                        // 分段进度：各 .part 的当前大小即该段已下字节（续传时含已有部分），
+                        // 界面据此画分块矩阵——不是按比例猜的填充
+                        let seg_bytes: Vec<u64> = (0..segs.len())
+                            .map(|i| part_len(save_path, i).min(segs[i].len()))
+                            .collect();
                         let _ = tx.send(TaskEvent::Progress(Progress {
                             downloaded,
                             total,
                             speed_bps: ema_speed,
                             pct: pct_of(downloaded, total),
+                            segments: seg_bytes,
                         }));
                         last_tick = Instant::now();
                         last_bytes = downloaded;
@@ -1350,6 +1365,7 @@ async fn run_segmented(
         total,
         speed_bps: 0.0,
         pct: 100.0,
+                segments: Vec::new(),
     }));
     log_evt(
         tx,

@@ -1,11 +1,12 @@
 <script setup lang="ts">
 // 外壳：标题栏 → 流速中枢仪表台 → 任务流列表 → 状态栏 → 弹窗族 → Toast
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAppStore } from './stores/app';
 import { isTauri } from './lib/bridge';
 import TitleBar from './components/TitleBar.vue';
 import FlowSpeedDial from './components/FlowSpeedDial.vue';
 import TaskStreamDeck from './components/TaskStreamDeck.vue';
+import TaskDetailDrawer from './components/TaskDetailDrawer.vue';
 import StatusBar from './components/StatusBar.vue';
 import NewTaskModal from './components/NewTaskModal.vue';
 import SettingsModal from './components/SettingsModal.vue';
@@ -15,6 +16,11 @@ import ToastContainer from './components/ToastContainer.vue';
 
 const store = useAppStore();
 const isNewTaskOpen = ref(false);
+// 右侧任务详情：由列表发出选中事件，抽屉常驻在布局里
+const selectedTaskId = ref<string | null>(null);
+const selectedTask = computed(() =>
+  selectedTaskId.value ? (store.tasks.find((t) => t.id === selectedTaskId.value) ?? null) : null,
+);
 const isSettingsOpen = ref(false);
 const isLogsOpen = ref(false);
 const isAboutOpen = ref(false);
@@ -64,8 +70,14 @@ onMounted(async () => {
   // 首次交互预热音频上下文（自动播放策略要求播放提示音前存在用户手势）
   window.addEventListener('pointerdown', () => store.prewarmAudio(), { once: true });
   store.init();
+  // 任务被删除/清理后，抽屉里指向的对象会消失 → 自动收起
+  watch(selectedTask, (t) => {
+    if (!t) selectedTaskId.value = null;
+  });
   if (isTauri) {
     const { listen } = await import('@tauri-apps/api/event');
+    // 悬浮控件的「新建任务」：窗口已被唤起，这里只需弹出对话框
+    void listen('ui:new-task', () => openNewTask());
     unlistenTakeover = await listen<{ url: string; fileName: string }>(
       'takeover:new-task',
       (e) => {
@@ -99,7 +111,12 @@ onBeforeUnmount(() => {
 
     <FlowSpeedDial :on-new-task="openNewTask" />
 
-    <TaskStreamDeck />
+    <div class="flex min-h-0 flex-1">
+      <div class="min-w-0 flex-1">
+        <TaskStreamDeck @select="(t) => (selectedTaskId = t.id)" />
+      </div>
+      <TaskDetailDrawer :task="selectedTask" @close="selectedTaskId = null" />
+    </div>
 
     <StatusBar
       :total-tasks="store.tasks.length"

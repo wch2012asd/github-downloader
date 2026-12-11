@@ -27,20 +27,32 @@ pub async fn create_http_task(
     if urls.is_empty() {
         return Err("至少需要一个下载地址".into());
     }
-    state
+    let segments = segments.unwrap_or(crate::core::config::DEFAULT_SEGMENTS as u32);
+    let use_clash = use_clash.unwrap_or(false);
+    let id = state
         .manager
         .enqueue(NewTask {
             kind: TaskKind::Http,
-            name,
-            save_dir,
+            name: name.clone(),
+            save_dir: save_dir.clone(),
             category: String::new(),
-            urls,
-            segments: Some(segments.unwrap_or(crate::core::config::DEFAULT_SEGMENTS as u32)),
+            urls: urls.clone(),
+            segments: Some(segments),
             limit_bps,
-            use_clash: use_clash.unwrap_or(false),
+            use_clash,
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::logs::append_engine(
+        &state.data_dir,
+        "info",
+        &format!(
+            "新建 HTTP 任务: {name} | 目录={save_dir} | 分块={segments} | Clash={use_clash} | 源数={} | url={}",
+            urls.len(),
+            urls.first().map(String::as_str).unwrap_or(""),
+        ),
+    );
+    Ok(id)
 }
 
 #[tauri::command]
@@ -355,21 +367,129 @@ fn delete_task_artifacts(save_dir: &Path, name: &str) {
     }
 }
 
+/// 任务详情面板的附加数据：镜像源、BT 文件列表、BT peer 列表。
+#[derive(serde::Serialize)]
+pub struct TaskDetailExtra {
+    pub sources: Vec<String>,
+    pub files: Vec<crate::engine::bt::BtFileRow>,
+    pub peers: Vec<crate::engine::bt::BtPeerRow>,
+}
+
+/// 查询任务详情附加数据（只读，不会创建 BT 会话）。
+///
+/// 逐文件进度与逐 peer 统计都来自 librqbit；任务未启动过或引擎未创建时返回空列表。
+#[tauri::command]
+pub async fn task_detail_extra(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<TaskDetailExtra, String> {
+    let sources = state
+        .store
+        .sources_of(&id)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.url)
+        .collect::<Vec<_>>();
+    let is_bt = matches!(
+        state.store.get_task(&id).await.map_err(|e| e.to_string())?,
+        Some(t) if matches!(t.kind, TaskKind::Bt)
+    );
+    let (mut files, peers) = if is_bt {
+        state
+            .manager
+            .bt_engine_ready()
+            .and_then(|e| e.task_snapshot(&id))
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // 引擎还没起来（任务未启动过）时，直接解析本地种子文件拿文件清单，
+    // 这样详情面板在启动前也能看到要下哪些文件。
+    if is_bt && files.is_empty() {
+        if let Some(src) = sources.iter().find(|s| !s.starts_with("magnet:")) {
+            if let Ok(bytes) = std::fs::read(src) {
+                if let Ok(meta) = librqbit::torrent_from_bytes(&bytes) {
+                    if let Ok(info) = meta.info.data.validate() {
+                        files = info
+                            .iter_file_details()
+                            .map(|d| crate::engine::bt::BtFileRow {
+                                name: d.filename.to_string(),
+                                length: d.len,
+                                downloaded: 0,
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+    Ok(TaskDetailExtra {
+        sources,
+        files,
+        peers,
+    })
+}
+
+/// 读取本地 .torrent 文件的真实名称（种子元数据里的 info.name）。
+///
+/// 供「新建任务」在用户选中种子文件后预填重命名框——种子文件名往往是
+/// `xxx [rutracker-69].torrent` 这类站点标记，真正的名字在元数据里。
+#[tauri::command]
+pub async fn probe_torrent_name(path: String) -> Result<String, String> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("读取种子文件失败: {e}"))?;
+    let meta = librqbit::torrent_from_bytes(&bytes).map_err(|e| format!("解析种子失败: {e}"))?;
+    meta.info
+        .data
+        .name
+        .and_then(|b| std::str::from_utf8(b.0).ok().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "种子里没有名称信息".to_string())
+}
+
+/// 从任务的 .torrent 源文件反推落盘相对路径（引擎句柄已不在内存时的兜底），成功则回写库。
+///
+/// 磁力链接没有本地种子文件，返回 None 由调用方回退到任务名。
+async fn derive_bt_rel_path(store: &store::Store, id: &str) -> Option<String> {
+    let source = store.sources_of(id).await.ok()?.first()?.url.clone();
+    let bytes = tokio::fs::read(&source).await.ok()?;
+    let rel = crate::engine::bt::rel_path_from_torrent(&bytes)?;
+    let _ = store.set_rel_path(id, &rel).await;
+    Some(rel)
+}
+
+/// 任务落盘路径：优先用引擎记录的 rel_path；BT 任务缺失时从种子文件反推。
+///
+/// HTTP 任务的落盘名恒等于任务名；BT 任务的落盘名来自种子内部，与显示名无关。
+async fn payload_path(store: &store::Store, t: &store::TaskRecord) -> PathBuf {
+    let rel = match &t.rel_path {
+        Some(rel) => rel.clone(),
+        None if matches!(t.kind, store::TaskKind::Bt) => {
+            derive_bt_rel_path(store, &t.id).await.unwrap_or_else(|| t.name.clone())
+        }
+        None => t.name.clone(),
+    };
+    Path::new(&t.save_dir).join(rel)
+}
+
 /// 启动时校验：已完成任务的落地文件是否还在，返回已缺失的任务 id。
 ///
 /// 文件可能被用户手工删除/移动，列表需要能标出来，否则「打开文件」只有点下去才知道。
 #[tauri::command]
 pub async fn check_missing_files(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
     let tasks = state.store.list_tasks().await.map_err(|e| e.to_string())?;
-    Ok(tasks
+    let mut missing = Vec::new();
+    for t in tasks
         .into_iter()
         .filter(|t| matches!(t.status, store::TaskStatus::Completed))
-        .filter(|t| {
-            let path = Path::new(&t.save_dir).join(&t.name);
-            !path.exists()
-        })
-        .map(|t| t.id)
-        .collect())
+    {
+        if !payload_path(&state.store, &t).await.exists() {
+            missing.push(t.id);
+        }
+    }
+    Ok(missing)
 }
 
 /// 用系统默认程序打开任务文件；文件不存在时返回错误（前端回退打开目录）。
@@ -381,7 +501,7 @@ pub async fn open_task_file(state: State<'_, Arc<AppState>>, id: String) -> Resu
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "任务不存在".to_string())?;
-    let path = Path::new(&t.save_dir).join(&t.name);
+    let path = payload_path(&state.store, &t).await;
     if !path.is_file() {
         return Err("文件不存在（尚未下载完成，或已被删除/移动）".into());
     }
@@ -405,7 +525,7 @@ pub async fn open_task_dir(state: State<'_, Arc<AppState>>, id: String) -> Resul
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "任务不存在".to_string())?;
-    let dir = Path::new(&t.save_dir).join(&t.name);
+    let dir = payload_path(&state.store, &t).await;
     let dir = if dir.is_file() {
         dir.parent().map(Path::to_path_buf).unwrap_or(dir)
     } else {
@@ -534,9 +654,9 @@ pub async fn probe_url(
     Ok(crate::engine::downloader::probe_url_meta(&url, proxy.as_deref(), 8).await)
 }
 
-/// 日志文件路径（数据目录下 logs/engine.log）。
+/// 当日日志文件路径（`logs/YYYY-MM-DD/engine.log`）。
 fn log_file_path(state: &AppState) -> PathBuf {
-    state.data_dir.join("logs").join("engine.log")
+    crate::logs::daily_path(&state.data_dir, "engine.log")
 }
 
 /// 追加日志行（前端日志缓冲批量落盘；崩溃/重启后可读回）。
@@ -576,7 +696,15 @@ pub async fn read_log_tail(
     state: State<'_, Arc<AppState>>,
     max_lines: Option<usize>,
 ) -> Result<Vec<String>, String> {
-    let path = log_file_path(&state);
+    // 当天没有日志时回退到最近一天，跨零点后仍能看到上一段记录
+    let today = log_file_path(&state);
+    let path = if today.exists() {
+        today
+    } else {
+        crate::logs::latest_dir(&state.data_dir)
+            .map(|d| d.join("engine.log"))
+            .unwrap_or(today)
+    };
     let max_lines = max_lines.unwrap_or(500).min(5000);
     tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
         use std::io::{Read, Seek, SeekFrom};

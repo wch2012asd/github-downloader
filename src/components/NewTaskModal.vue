@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 新建下载任务：常规链接 / 磁力 BT / 批量导入 三标签
 import { ref, watch } from 'vue';
-import { Clipboard, Download, Folder, Link2, ListPlus, Magnet, X } from 'lucide-vue-next';
+import { Clipboard, Download, FileUp, Folder, Link2, ListPlus, Magnet, X } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
 import { api, isTauri } from '../lib/bridge';
 
@@ -147,6 +147,44 @@ async function browseFolder() {
   }
 }
 
+/** 选择本地 .torrent 文件：直接作为 BT 任务的 source（后端 from_cli_argument 支持文件路径） */
+async function pickTorrentFile() {
+  if (!isTauri) {
+    store.addToast('浏览器演示模式不支持选择文件', 'info');
+    return;
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({
+      multiple: false,
+      title: '选择 Torrent 种子文件',
+      filters: [{ name: 'Torrent 种子', extensions: ['torrent'] }],
+    });
+    if (typeof picked !== 'string' || !picked) return;
+    // 系统对话框永远会列出「容器型」条目（Windows 把 .zip 当压缩文件夹），过滤器拦不住它，
+    // 所以选中后自己再校验一次，避免建出一个必然解析失败的 BT 任务
+    if (!/\.torrent$/i.test(picked)) {
+      errorMsg.value = '请选择 .torrent 种子文件';
+      store.addToast('选中的不是种子文件，已忽略', 'error');
+      return;
+    }
+    url.value = picked;
+    const base = picked.replace(/\\/g, '/').split('/').pop() || 'BT_Torrent_Task';
+    fileName.value = base;
+    fileNameAuto.value = false;
+    errorMsg.value = '';
+    // 种子文件名常带站点标记（如 [rutracker-69].torrent），真实名字在元数据里
+    try {
+      const real = await api.probeTorrentName(picked);
+      if (real) fileName.value = real;
+    } catch {
+      // 解析失败就沿用文件名，仍可手动改
+    }
+  } catch (e) {
+    store.addToast(`选择种子文件失败: ${String(e)}`, 'error');
+  }
+}
+
 async function submit() {
   try {
     if (tab.value === 'batch') {
@@ -280,13 +318,23 @@ async function submit() {
               <label class="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
                 {{ tab === 'magnet' ? '磁力链接 (magnet:?xt=...) 或 Torrent' : '下载链接 (HTTP / HTTPS)' }}
               </label>
-              <button
-                type="button"
-                class="flex cursor-pointer items-center gap-1 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
-                @click="pasteClipboard"
-              >
-                <Clipboard class="h-3 w-3" /><span>粘贴剪贴板</span>
-              </button>
+              <div class="flex items-center gap-3">
+                <button
+                  v-if="tab === 'magnet'"
+                  type="button"
+                  class="flex cursor-pointer items-center gap-1 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
+                  @click="pickTorrentFile"
+                >
+                  <FileUp class="h-3 w-3" /><span>选择 .torrent 文件</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex cursor-pointer items-center gap-1 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
+                  @click="pasteClipboard"
+                >
+                  <Clipboard class="h-3 w-3" /><span>粘贴剪贴板</span>
+                </button>
+              </div>
             </div>
             <input
               type="text"

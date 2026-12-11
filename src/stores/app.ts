@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   dhtEnabled: true,
   btPort: 6881,
+  btTrackers: '',
   proxyPort: 7890,
   browserTakeoverEnabled: true,
   browserTakeoverPort: 24556,
@@ -36,6 +37,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   ghproxyPrefix: 'https://ghproxy.net/',
   kkgithubHost: 'https://kkgithub.com',
   classifyEnabled: true,
+  miniWidgetEnabled: true,
+  miniWidgetActiveOnly: false,
   categoryDirs: { archive: '', app: '', video: '', doc: '' },
   turtleMode: false,
 };
@@ -256,6 +259,7 @@ export const useAppStore = defineStore('app', {
           globalDownloadLimit: num('global_limit_bps', this.settings.globalDownloadLimit * 1024) / 1024,
           dhtEnabled: (raw.bt_enable_dht ?? 'true') === 'true',
           btPort: num('bt_listen_port', this.settings.btPort),
+          btTrackers: raw.bt_extra_trackers ?? this.settings.btTrackers,
           proxyPort: num('proxy_port', this.settings.proxyPort),
           browserTakeoverEnabled:
             (raw.browser_takeover_enabled ?? 'true') === 'true',
@@ -267,6 +271,8 @@ export const useAppStore = defineStore('app', {
           maxConcurrent: num('max_concurrent', this.settings.maxConcurrent),
           soundEnabled: (raw.sound_enabled ?? 'true') === 'true',
           autoOpen: (raw.auto_open ?? 'false') === 'true',
+          miniWidgetEnabled: (raw.mini_widget_enabled ?? 'true') === 'true',
+          miniWidgetActiveOnly: (raw.mini_widget_active_only ?? 'false') === 'true',
           globalUploadLimit: num('bt_upload_limit_bps', this.settings.globalUploadLimit * 1024) / 1024,
           classifyEnabled: (raw.classify_enabled ?? 'true') === 'true',
           categoryDirs: {
@@ -338,6 +344,8 @@ export const useAppStore = defineStore('app', {
           t.downloadedSize = ev.Progress.downloaded;
           t.speed = ev.Progress.speed_bps;
           if (ev.Progress.total > 0) t.totalSize = ev.Progress.total;
+          // 真实逐段字节（后端从 .part 读取），分块矩阵据此着色
+          if (ev.Progress.segments?.length) t.segmentBytes = ev.Progress.segments;
           // 状态广播漏网兜底：有进度事件流动 = 引擎正在传输
           if (t.status !== 'completed' && t.status !== 'paused') t.status = 'downloading';
           // 分段状态跟随字节进度重排（等段顺序填充；真实分段快照经 IPC 后替换）
@@ -349,6 +357,10 @@ export const useAppStore = defineStore('app', {
         }
         return;
       }
+      if (ev.NameResolved) {
+        if (t) t.name = ev.NameResolved;
+        return;
+      }
       if (ev.BtProgress) {
         if (t) {
           t.downloadedSize = ev.BtProgress.downloaded;
@@ -356,6 +368,19 @@ export const useAppStore = defineStore('app', {
           t.speed = ev.BtProgress.down_bps;
           t.uploadSpeed = ev.BtProgress.up_bps;
           if (t.status !== 'completed' && t.status !== 'paused') t.status = 'downloading';
+          // BT 诊断信息：详情面板据此显示真实 peer 状态（0% 时用来定位卡点）
+          t.bt = {
+            peersLive: ev.BtProgress.peers_live,
+            peersConnecting: ev.BtProgress.peers_connecting,
+            peersQueued: ev.BtProgress.peers_queued,
+            peersSeen: ev.BtProgress.peers_seen,
+            peersSeeders: ev.BtProgress.peers_seeders,
+            peersDead: ev.BtProgress.peers_dead,
+            uploaded: ev.BtProgress.uploaded,
+            etaSecs: ev.BtProgress.eta_secs,
+            dhtNodes: ev.BtProgress.dht_nodes + ev.BtProgress.dht_nodes_v6,
+            engineError: ev.BtProgress.engine_error,
+          };
         }
         if (ev.BtProgress.dht_nodes > 0) this.dhtNodes = ev.BtProgress.dht_nodes;
         return;
@@ -728,6 +753,7 @@ export const useAppStore = defineStore('app', {
         if (partial.theme !== undefined) await api.setSetting('theme_dark', String(partial.theme === 'dark'));
         if (partial.dhtEnabled !== undefined) await api.setSetting('bt_enable_dht', String(partial.dhtEnabled));
         if (partial.btPort !== undefined) await api.setSetting('bt_listen_port', String(partial.btPort));
+        if (partial.btTrackers !== undefined) await api.setSetting('bt_extra_trackers', partial.btTrackers);
         if (partial.proxyPort !== undefined) await api.setSetting('proxy_port', String(partial.proxyPort));
         if (partial.browserTakeoverEnabled !== undefined)
           await api.setSetting('browser_takeover_enabled', String(partial.browserTakeoverEnabled));
@@ -747,6 +773,14 @@ export const useAppStore = defineStore('app', {
         if (partial.soundEnabled !== undefined)
           await api.setSetting('sound_enabled', String(partial.soundEnabled));
         if (partial.autoOpen !== undefined) await api.setSetting('auto_open', String(partial.autoOpen));
+        if (partial.miniWidgetEnabled !== undefined || partial.miniWidgetActiveOnly !== undefined) {
+          if (partial.miniWidgetEnabled !== undefined)
+            await api.setSetting('mini_widget_enabled', String(partial.miniWidgetEnabled));
+          if (partial.miniWidgetActiveOnly !== undefined)
+            await api.setSetting('mini_widget_active_only', String(partial.miniWidgetActiveOnly));
+          // 立即按新策略生效（控件可能正显示着）
+          await api.refreshMiniWidget();
+        }
         if (partial.globalUploadLimit !== undefined) {
           const bps = Math.max(0, Math.round(partial.globalUploadLimit * 1024));
           await api.setBtUploadLimit(bps);

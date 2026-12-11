@@ -31,6 +31,37 @@ const detecting = ref(false);
 const testing = ref(false);
 const clashOk = ref(false);
 const clashTestText = ref('');
+// 开机自启由插件管理（写注册表 Run 项），不落在我们的设置库里，因此即时生效、
+// 每次打开设置页从插件读回真实状态
+const autostart = ref(false);
+const autostartBusy = ref(false);
+
+async function loadAutostart() {
+  if (!isTauri) return;
+  try {
+    autostart.value = await api.getAutostart();
+  } catch {
+    autostart.value = false;
+  }
+}
+
+async function toggleAutostart(enabled: boolean) {
+  if (!isTauri) {
+    store.addToast('浏览器演示模式不支持开机自启', 'info');
+    return;
+  }
+  autostartBusy.value = true;
+  try {
+    await api.setAutostart(enabled);
+    autostart.value = await api.getAutostart();
+    store.addLog(enabled ? '已开启开机自动启动' : '已关闭开机自动启动', 'info');
+  } catch (e) {
+    autostart.value = await api.getAutostart().catch(() => false);
+    store.addToast(`设置开机自启失败: ${String(e)}`, 'error');
+  } finally {
+    autostartBusy.value = false;
+  }
+}
 
 async function detectPort() {
   if (!isTauri) {
@@ -86,7 +117,10 @@ async function testConnection() {
 watch(
   () => props.isOpen,
   (open) => {
-    if (open) Object.assign(local, snapshot());
+    if (open) {
+      Object.assign(local, snapshot());
+      void loadAutostart();
+    }
   },
 );
 
@@ -251,6 +285,32 @@ function copyToken(token: string) {
               <input v-model="local.autoOpen" type="checkbox" class="h-4 w-4 rounded text-blue-600 focus:ring-0" />
               <span class="text-slate-700 dark:text-slate-300">下载完成后自动打开所在文件夹</span>
             </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input
+                :checked="autostart"
+                :disabled="autostartBusy"
+                type="checkbox"
+                class="h-4 w-4 rounded text-blue-600 focus:ring-0 disabled:opacity-50"
+                @change="toggleAutostart(($event.target as HTMLInputElement).checked)"
+              />
+              <span class="text-slate-700 dark:text-slate-300">开机自动启动（立即生效）</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="local.miniWidgetEnabled" type="checkbox" class="h-4 w-4 rounded text-blue-600 focus:ring-0" />
+              <span class="text-slate-700 dark:text-slate-300">最小化到托盘时显示悬浮小控件</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-2"
+              :class="local.miniWidgetEnabled ? '' : 'opacity-50'"
+            >
+              <input
+                v-model="local.miniWidgetActiveOnly"
+                :disabled="!local.miniWidgetEnabled"
+                type="checkbox"
+                class="h-4 w-4 rounded text-blue-600 focus:ring-0"
+              />
+              <span class="text-slate-700 dark:text-slate-300">仅在存在下载任务时显示（空闲自动隐藏）</span>
+            </label>
 
             <!-- 分类保存目录 -->
             <div class="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">
@@ -397,6 +457,21 @@ function copyToken(token: string) {
                 max="65535"
                 class="h-9 w-full rounded-md border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100"
               />
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="font-semibold text-slate-700 dark:text-slate-300">公共 tracker（每行一个，启动 BT 任务时追加到种子自带 announce 之后）</label>
+              <textarea
+                v-model="local.btTrackers"
+                rows="6"
+                spellcheck="false"
+                class="w-full resize-y rounded-md border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100"
+                placeholder="留空 = 只使用种子自带的 announce"
+              ></textarea>
+              <p class="text-[10px] leading-relaxed text-slate-400">
+                内置列表为实测可返回 peer 的 HTTPS tracker：DHT 与 UDP tracker 在代理/节点环境下常被静默丢弃，HTTPS announce
+                走 443 与网页流量同路径，可靠性更高。清空并保存 = 关闭追加；修改后需重启应用生效。
+              </p>
             </div>
 
             <div class="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">

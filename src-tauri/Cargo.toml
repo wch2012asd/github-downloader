@@ -18,9 +18,10 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 下载器刻意不启用 gzip/brotli 等解压特性：必须拿到与 Content-Length 一致的原始字节，
@@ -34,6 +35,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 # BT 引擎：磁力/.torrent、DHT、UPnP（纯 Rust；默认完成即停做种见 engine/bt.rs）
 librqbit = "9.1"
 anyhow = "1"
+# BT 引擎（librqbit）的 DHT/tracker/peer 日志走 tracing；不装订阅器时这些日志会被丢弃，
+# 出问题只能盲猜（典型：DHT 引导失败、tracker announce 被拒）
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 lto = "thin"

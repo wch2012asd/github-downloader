@@ -21,6 +21,23 @@
         "decorations": false,
         "resizable": true,
         "center": true
+      },
+      {
+        "label": "mini",
+        "title": "VortexDL",
+        "url": "index.html?mini=1",
+        "width": 96,
+        "height": 72,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "visible": false
       }
     ],
     "security": {

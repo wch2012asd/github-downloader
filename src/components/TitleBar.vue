@@ -4,7 +4,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { Search, Moon, Sun, Minus, Square, X, Check } from 'lucide-vue-next';
 import { useAppStore } from '../stores/app';
-import { isTauri } from '../lib/bridge';
+import { api, isTauri } from '../lib/bridge';
 
 defineProps<{ matchCount?: number }>();
 
@@ -53,7 +53,8 @@ onMounted(async () => {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     const w = getCurrentWindow();
     win = {
-      minimize: () => void w.minimize(),
+      // 最小化 = 隐藏到托盘并弹出悬浮控件（隐藏动作在 Rust 侧，避免与启动阶段窗口事件竞态）
+      minimize: () => void api.hideMainToTray(),
       toggleMaximize: () => void w.toggleMaximize(),
       close: () => void w.close(),
     };

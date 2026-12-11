@@ -10,7 +10,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 
 export interface BackendEvent {
   Log?: [string, string]; // [Level, message]
-  Progress?: { downloaded: number; total: number; speed_bps: number; pct: number };
+  Progress?: { downloaded: number; total: number; speed_bps: number; pct: number; segments: number[] };
   BtProgress?: {
     downloaded: number;
     total: number;
@@ -18,9 +18,21 @@ export interface BackendEvent {
     up_bps: number;
     pct: number;
     dht_nodes: number;
+    dht_nodes_v6: number;
+    peers_live: number;
+    peers_connecting: number;
+    peers_queued: number;
+    peers_seen: number;
+    peers_seeders: number;
+    peers_dead: number;
+    uploaded: number;
+    eta_secs: number | null;
+    engine_error: string | null;
   };
   /** 后端状态串：queued/downloading/paused/completed/failed/cancelled */
   Status?: string;
+  /** BT 拿到种子元数据后的真实任务名 */
+  NameResolved?: string;
   Finished?: { ok: boolean; reason: string };
 }
 
@@ -96,11 +108,67 @@ export const api = {
   checkMissingFiles(): Promise<string[]> {
     return invoke('check_missing_files');
   },
+  /** 任务详情附加数据：镜像源、BT 文件清单、BT peer 列表（只读） */
+  taskDetailExtra(id: string): Promise<{
+    sources: string[];
+    files: { name: string; length: number; downloaded: number }[];
+    peers: { addr: string; client: string | null; state: string; kind: string | null; fetched: number; uploaded: number }[];
+  }> {
+    return invoke('task_detail_extra', { id });
+  },
+  /** 读取本地 .torrent 的真实名称（种子元数据 info.name） */
+  probeTorrentName(path: string): Promise<string> {
+    return invoke('probe_torrent_name', { path });
+  },
   /** 窗口获得/失去焦点（用于回到前台时重查文件是否还在） */
   async onWindowFocus(handler: (focused: boolean) => void): Promise<() => void> {
     const win = await api.getWindow();
     if (!win) return () => {};
     return win.onFocusChanged(({ payload }) => handler(payload));
+  },
+  /** 悬浮控件被点击：回到主界面（显隐逻辑在 Rust 侧，前端不需要窗口写权限） */
+  miniOpenMain(): Promise<void> {
+    return invoke('mini_open_main');
+  },
+  /** 悬浮控件展开/收起（窗口尺寸随之变化） */
+  miniSetExpanded(expanded: boolean): Promise<{ h: 'start' | 'end'; v: 'down' | 'up' }> {
+    return invoke('mini_set_expanded', { expanded });
+  },
+  /** 鼠标移入贴边状态的控件：拉回屏幕内 */
+  miniUnsnap(): Promise<void> {
+    return invoke('mini_unsnap');
+  },
+  /** 用户开始拖动：允许松开后重新判定边缘吸附 */
+  miniDragStarted(): Promise<void> {
+    return invoke('mini_drag_started');
+  },
+  /** 悬浮控件里点「新建任务」：回主界面并弹出新建任务窗 */
+  miniOpenNewTask(): Promise<void> {
+    return invoke('mini_open_new_task');
+  },
+  /** 标题栏最小化：隐藏主窗口并弹出悬浮控件 */
+  hideMainToTray(): Promise<void> {
+    return invoke('hide_main_to_tray');
+  },
+  /** 悬浮控件右键菜单（原生菜单，由 Rust 在光标处弹出） */
+  showMiniMenu(): Promise<void> {
+    return invoke('show_mini_menu');
+  },
+  /** 设置变更后按新策略立即刷新悬浮控件显隐 */
+  refreshMiniWidget(): Promise<void> {
+    return invoke('refresh_mini_widget_cmd');
+  },
+  /** 拖动当前窗口（悬浮控件按住拖动时调用） */
+  async startDragging(): Promise<void> {
+    const win = await api.getWindow();
+    if (win) await win.startDragging();
+  },
+  /** 当前是否已设置开机自启（读插件状态，不落我们的设置库） */
+  getAutostart(): Promise<boolean> {
+    return invoke('plugin:autostart|is_enabled');
+  },
+  setAutostart(enabled: boolean): Promise<void> {
+    return invoke(enabled ? 'plugin:autostart|enable' : 'plugin:autostart|disable');
   },
   async getSettings(): Promise<Record<string, string>> {
     return invoke('get_settings');

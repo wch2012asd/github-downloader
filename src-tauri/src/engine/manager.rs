@@ -31,6 +31,10 @@ enum Cmd {
     Done(String, bool, String),
     /// 进度落库（引擎事件 500ms 节流；HTTP/BT 共用）
     Progress(String, u64, Option<u64>),
+    /// BT 元数据里的真实任务名（创建时只能用 .torrent 文件名/磁力 dn）
+    Rename(String, String),
+    /// BT 落盘相对路径（存在性检测与打开文件/目录都以它为准）
+    RelPath(String, String),
     /// 并行上限调大后重新补位
     Refill,
 }
@@ -233,6 +237,11 @@ impl TaskManager {
     }
 
     /// 按设置惰性创建共享 BT 会话（应用内唯一入口，已存在的会话直接复用）。
+    /// 只读：会话已创建则返回，不触发创建（详情查询不该有副作用）。
+    pub fn bt_engine_ready(&self) -> Option<Arc<BtEngine>> {
+        self.bt.get().cloned()
+    }
+
     pub async fn bt_engine(&self) -> Result<Arc<BtEngine>, String> {
         if let Some(e) = self.bt.get() {
             return Ok(e.clone());
@@ -295,10 +304,17 @@ impl TaskManager {
                     .first()
                     .map(|s| s.url.clone())
                     .ok_or_else(|| "BT 任务缺少磁力/种子源".to_string())?;
+                // 公共 tracker：设置缺失时用内置列表，显式存空串 = 用户关闭追加
+                let trackers_raw = self
+                    .setting_of("bt_extra_trackers")
+                    .await
+                    .unwrap_or_else(|| bt::DEFAULT_EXTRA_TRACKERS.to_string());
                 let spec = BtSpec {
+                    task_id: id.to_string(),
                     source,
                     save_dir: record.save_dir.clone(),
                     initial_peers: Vec::new(),
+                    extra_trackers: bt::parse_trackers(&trackers_raw),
                 };
                 // 包装：bt::run 的任何错误路径都必须以 Finished 收尾（否则任务卡死在下载中）
                 let run_ctrl = ctrl.clone();
@@ -349,12 +365,20 @@ async fn forward_events(
                 break;
             }
             TaskEvent::Progress(p) => {
-                let _ = events.send((id.clone(), TaskEvent::Progress(p)));
                 cmd_tx.send(Cmd::Progress(id.clone(), p.downloaded, Some(p.total))).ok();
+                let _ = events.send((id.clone(), TaskEvent::Progress(p)));
             }
             TaskEvent::BtProgress(p) => {
                 let _ = events.send((id.clone(), TaskEvent::BtProgress(p.clone())));
                 cmd_tx.send(Cmd::Progress(id.clone(), p.downloaded, Some(p.total))).ok();
+            }
+            TaskEvent::NameResolved(name) => {
+                cmd_tx.send(Cmd::Rename(id.clone(), name.clone())).ok();
+                let _ = events.send((id.clone(), TaskEvent::NameResolved(name)));
+            }
+            TaskEvent::RelPathResolved(rel) => {
+                cmd_tx.send(Cmd::RelPath(id.clone(), rel.clone())).ok();
+                let _ = events.send((id.clone(), TaskEvent::RelPathResolved(rel)));
             }
             other => {
                 let _ = events.send((id.clone(), other));
@@ -479,6 +503,12 @@ impl TaskManager {
                     .store
                     .update_progress(&id, received as i64, total.map(|t| t as i64))
                     .await;
+            }
+            Cmd::Rename(id, name) => {
+                let _ = self.store.update_name(&id, &name).await;
+            }
+            Cmd::RelPath(id, rel) => {
+                let _ = self.store.set_rel_path(&id, &rel).await;
             }
             Cmd::Done(id, ok, reason) => {
                 let was_cancel = {

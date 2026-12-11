@@ -9,7 +9,7 @@ const props = defineProps<{ onNewTask: () => void }>();
 const store = useAppStore();
 
 const appStartedAt = Date.now();
-const dhtNodes = computed(() => store.dhtNodes ?? 488);
+const dhtNodes = computed(() => store.dhtNodes ?? 0);
 
 const speedMb = computed(() => (store.aggregateStats.totalSpeed / (1024 * 1024)).toFixed(1));
 const uploadMb = computed(() => (store.aggregateStats.totalUploadSpeed / (1024 * 1024)).toFixed(1));

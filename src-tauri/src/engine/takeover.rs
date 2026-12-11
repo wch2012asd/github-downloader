@@ -130,7 +130,7 @@ async fn handle_conn(
     writer.write_all(payload.as_bytes()).await?;
     writer.flush().await?;
     // 这条链路此前没有任何可观测点，出问题时无法判断扩展是否发起、在哪一步被拒，
-    // 所以每个请求都留一行（logs/takeover.log）。
+    // 所以每个请求都留一行（logs/YYYY-MM-DD/takeover.log）。
     log_takeover(
         &state,
         &format!("{} token_ok={} -> {status} {payload}", path.trim(), token_ok),
@@ -138,20 +138,13 @@ async fn handle_conn(
     Ok(())
 }
 
-/// 追加一行接管日志到 `logs/takeover.log`（失败静默：日志不能影响接管本身）。
+/// 追加一行接管日志到 `logs/YYYY-MM-DD/takeover.log`（失败静默：日志不能影响接管本身）。
 fn log_takeover(state: &Arc<AppState>, line: &str) {
-    use std::io::Write;
-    let path = state.data_dir.join("logs").join("takeover.log");
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{ts} {line}");
-    }
+    crate::logs::append(&state.data_dir, "takeover.log", &format!("{ts} {line}"));
 }
 
 /// 处理接管下载：把链接交给界面弹「新建任务」确认，不直接入队。

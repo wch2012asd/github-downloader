@@ -100,7 +100,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
 
       <div class="hidden items-center gap-1 text-slate-500 dark:text-slate-400 md:flex">
         <Globe class="h-3 w-3 text-emerald-500" />
-        <span>DHT: {{ dhtNodes ?? 488 }} 节点</span>
+        <span>DHT 路由表: {{ dhtNodes && dhtNodes > 0 ? `${dhtNodes} 条` : '空' }}</span>
       </div>
 
       <span class="text-slate-300 dark:text-slate-700">|</span>

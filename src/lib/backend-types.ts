@@ -5,6 +5,7 @@ export interface BackendTask {
   name: string;
   save_dir: string;
   category: string;
+  /** 与 Rust TaskStatus 的小写序列化保持一致（勿改成 PascalCase） */
   status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'cancelled';
   total_bytes: number | null;
   received_bytes: number;

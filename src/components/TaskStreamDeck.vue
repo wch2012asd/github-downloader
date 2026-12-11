@@ -2,7 +2,7 @@
 // 任务流列表：状态×格式筛选条 + 任务卡片（扩展名徽标/分段流管/行内操作/展开遥测架）
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import {
-  Play, Pause, RotateCw, FolderOpen, Trash2, Copy, ChevronDown, ChevronUp,
+  Play, Pause, RotateCw, FolderOpen, Trash2, Copy, ChevronDown, ChevronRight,
   CheckCircle2, Check, Film, Archive, Package, FileText, Magnet, Archive as ArchiveIcon,
   ShieldCheck, Pencil, FileWarning,
 } from 'lucide-vue-next';
@@ -13,7 +13,8 @@ import { formatBytes, formatSpeed, formatEta, formatDate } from '../utils/format
 import type { DownloadTask, TaskCategory, ViewFilter } from '../types';
 
 const store = useAppStore();
-const expandedTaskId = ref<string | null>(null);
+// 详情改由右侧栏展示：卡片只发出选中事件
+const emit = defineEmits<{ (e: 'select', task: DownloadTask): void }>();
 const copiedHash = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; task: DownloadTask } | null>(null);
 const deleteConfirm = ref<{ task: DownloadTask; deleteFiles: boolean } | null>(null);
@@ -85,9 +86,6 @@ function fileBadge(category: TaskCategory, filename: string) {
   }
 }
 
-function toggleExpand(id: string) {
-  expandedTaskId.value = expandedTaskId.value === id ? null : id;
-}
 
 async function copyUrl(task: DownloadTask) {
   if (!task.url) {
@@ -349,80 +347,15 @@ async function copyHash(hash: string) {
             </button>
 
             <button
-              :title="expandedTaskId === task.id ? '收起详情' : '展开多线程切片与文件元数据'"
+              title="查看任务详情"
               class="cursor-pointer rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              @click="toggleExpand(task.id)"
+              @click.stop="emit('select', task)"
             >
-              <ChevronUp v-if="expandedTaskId === task.id" class="h-3.5 w-3.5" />
-              <ChevronDown v-else class="h-3.5 w-3.5" />
+              <ChevronRight class="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
 
-        <!-- 展开遥测架 -->
-        <div
-          v-if="expandedTaskId === task.id"
-          class="animate-in space-y-3.5 border-t border-slate-200 bg-slate-50/80 px-5 py-4 text-xs duration-150 dark:border-slate-800/80 dark:bg-slate-950/40"
-        >
-          <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <div class="rounded-xl border border-slate-200 bg-white p-2.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900 dark:shadow-none">
-              <span class="text-[10px] text-slate-400">Windows 本地保存目录</span>
-              <div class="mt-0.5 truncate font-mono text-[11px] text-slate-800 dark:text-slate-200">
-                {{ task.savePath }}\{{ task.name }}
-              </div>
-            </div>
-            <div class="rounded-xl border border-slate-200 bg-white p-2.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900 dark:shadow-none">
-              <span class="text-[10px] text-slate-400">创建时间与连接池</span>
-              <div class="mt-0.5 font-mono text-[11px] text-slate-800 dark:text-slate-200">
-                {{ formatDate(task.createdAt) }} · {{ task.threads }} 个分块 Worker
-              </div>
-            </div>
-            <div class="rounded-xl border border-slate-200 bg-white p-2.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900 dark:shadow-none">
-              <div class="flex items-center justify-between">
-                <span class="text-[10px] text-slate-400">{{ task.errorMessage ? '错误信息' : '任务状态' }}</span>
-                <button
-                  v-if="task.url"
-                  class="flex cursor-pointer items-center gap-1 text-[10px] text-blue-600 hover:underline dark:text-blue-400"
-                  @click="copyUrl(task)"
-                >
-                  <Check v-if="copiedHash === task.url" class="h-3 w-3 text-emerald-500" />
-                  <Copy v-else class="h-3 w-3" />
-                  <span>{{ copiedHash === task.url ? '已复制' : '复制链接' }}</span>
-                </button>
-              </div>
-              <div class="mt-0.5 truncate font-mono text-[10px]" :class="task.errorMessage ? 'text-rose-500' : 'text-slate-500'">
-                {{ task.errorMessage || '下载通道正常' }}
-              </div>
-            </div>
-          </div>
-
-          <!-- 分段矩阵 -->
-          <div v-if="task.segments.length" class="space-y-1.5">
-            <div class="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-              <span>并行分块 Worker 状态分布 ({{ task.segments.length }} 线程)</span>
-              <span class="font-mono tabular-nums text-slate-500">
-                {{ task.segments.filter((s) => s.status === 'completed').length }}/{{ task.segments.length }} 已交付
-              </span>
-            </div>
-            <div class="grid grid-cols-4 gap-1 sm:grid-cols-8 lg:grid-cols-16">
-              <div
-                v-for="seg in task.segments"
-                :key="seg.id"
-                class="rounded border p-1 text-center transition-all"
-                :class="
-                  seg.status === 'completed'
-                    ? 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400'
-                    : seg.status === 'active'
-                      ? 'border-sky-400 bg-sky-500/15 font-bold text-sky-600 dark:text-sky-300'
-                      : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-transparent dark:bg-slate-800 dark:text-slate-500'
-                "
-                :title="`分块 #${seg.id}: ${seg.status === 'completed' ? '已完成' : seg.status === 'active' ? '高速传输' : '就绪'}`"
-              >
-                <div class="text-[9px] font-mono leading-none">#{{ seg.id }}</div>
-              </div>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
 

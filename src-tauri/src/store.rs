@@ -17,7 +17,11 @@ use sqlx::{Row, SqlitePool};
 use crate::core::config::Config;
 
 /// 任务类型。
+///
+/// 序列化为小写（`http`/`bt`），与前端 TS 类型和 STATUS_MAP 约定一致——
+/// 默认的 PascalCase（`Http`/`Bt`）会导致前端 `kind === 'bt'` 判断全部失效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskKind {
     Http,
     Bt,
@@ -39,7 +43,10 @@ impl TaskKind {
 }
 
 /// 任务状态（队列语义见 engine 模块）。
+///
+/// 同样序列化为小写，前端 STATUS_MAP 以小写为键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
     Queued,
     Downloading,
@@ -107,6 +114,10 @@ pub struct TaskRecord {
     pub limit_bps: Option<i64>,
     /// 是否经 Clash 本地代理下载
     pub use_clash: bool,
+    /// 落地文件相对 save_dir 的真实路径。
+    /// HTTP 任务 = 任务名；BT 任务 = 种子内部的文件/目录名（可能与显示名不同），
+    /// 存在性检测与「打开文件/目录」都以它为准，NULL 时回退到 name。
+    pub rel_path: Option<String>,
     /// 首源 URL（list_tasks 子查询附带；不落库）
     #[serde(default)]
     pub url: String,
@@ -204,7 +215,8 @@ impl Store {
                 error          TEXT,
                 segments       INTEGER,
                 limit_bps      INTEGER,
-                use_clash      INTEGER NOT NULL DEFAULT 0
+                use_clash      INTEGER NOT NULL DEFAULT 0,
+                rel_path       TEXT
             );
             CREATE TABLE IF NOT EXISTS task_sources (
                 task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -220,6 +232,9 @@ impl Store {
         .await?;
         // 旧库迁移：v3.0-dev 早期建的表缺 use_clash 列，补列（已存在则忽略报错）
         let _ = sqlx::query("ALTER TABLE tasks ADD COLUMN use_clash INTEGER NOT NULL DEFAULT 0")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE tasks ADD COLUMN rel_path TEXT")
             .execute(&self.pool)
             .await;
         Ok(())
@@ -270,6 +285,7 @@ impl Store {
             segments: row.get::<Option<i64>, _>("segments").map(|s| s as u32),
             limit_bps: row.get("limit_bps"),
             use_clash: row.get::<i64, _>("use_clash") != 0,
+            rel_path: row.try_get("rel_path").ok().flatten(),
             url: row.try_get("primary_url").unwrap_or_default(),
         }
     }
@@ -320,6 +336,26 @@ impl Store {
         .bind(now_millis())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// 只改任务显示名（BT 任务拿到种子元数据后，用其中的真实名称覆盖 .torrent 文件名）。
+    pub async fn update_name(&self, id: &str, name: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE tasks SET name = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// 记录落地相对路径（BT 任务的真实文件/目录名；见 `TaskRecord::rel_path`）。
+    pub async fn set_rel_path(&self, id: &str, rel: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE tasks SET rel_path = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(rel)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
